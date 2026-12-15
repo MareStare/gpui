@@ -70,6 +70,7 @@ mod async_context;
 #[cfg(feature = "bench-support")]
 mod bench_context;
 mod context;
+pub(crate) mod draw_effects;
 mod entity_map;
 #[cfg(any(test, feature = "test-support"))]
 mod headless_app_context;
@@ -1065,6 +1066,7 @@ pub struct App {
     /// accesskit APIs will be called when this flag is set.
     pub(crate) accessibility_force_disabled: bool,
     pending_updates: usize,
+    pub(crate) draw_effects: draw_effects::DrawEffects,
     quit_mode: QuitMode,
     quitting: bool,
 
@@ -1116,6 +1118,7 @@ impl App {
                 mode: GpuiMode::Production,
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
+                draw_effects: Default::default(),
                 active_drag: None,
                 platform_owned_drag: None,
                 background_executor,
@@ -2461,6 +2464,8 @@ impl App {
                     }
 
                     self.event_arena.clear();
+                    #[cfg(debug_assertions)]
+                    self.draw_effects.end_flush();
                     break;
                 }
             }
@@ -2736,6 +2741,12 @@ impl App {
 
         self.foreground_executor
             .spawn_with_priority(priority, async move { f(&mut cx).await }.boxed_local())
+    }
+
+    /// True while a window builds a frame: from the layout of the frame
+    /// until its focus listeners run.
+    pub fn is_building_frame(&self) -> bool {
+        self.draw_effects.is_building_frame()
     }
 
     /// Schedules the given function to be run at the end of the current effect cycle, allowing entities
@@ -3442,6 +3453,9 @@ impl App {
 
     /// Tell GPUI that an entity has changed and observers of it should be notified.
     pub fn notify(&mut self, entity_id: EntityId) {
+        if self.draw_effects.hold_notify(entity_id) {
+            return;
+        }
         let window_invalidators = mem::take(
             self.window_invalidators_by_entity
                 .entry(entity_id)

@@ -74,6 +74,8 @@ mod native_view;
 mod prompts;
 mod tooltip_place;
 
+#[cfg(debug_assertions)]
+use crate::app::draw_effects::SelfDraws;
 pub use a11y::A11ySubtreeBuilder;
 use native_view::NativeViewState;
 pub use native_view::{NativeView, NativeViewId};
@@ -138,6 +140,8 @@ struct WindowInvalidatorInner {
     #[cfg(feature = "profiler")]
     pub frame_dirty: FrameDirtyAccumulator,
     pub platform_waker: Option<Rc<dyn Fn()>>,
+    #[cfg(debug_assertions)]
+    self_draws: SelfDraws,
 }
 
 /// Per-frame invalidation bookkeeping, drained at draw time and emitted to the
@@ -170,6 +174,8 @@ impl WindowInvalidator {
                 #[cfg(feature = "profiler")]
                 frame_dirty: FrameDirtyAccumulator::default(),
                 platform_waker: None,
+                #[cfg(debug_assertions)]
+                self_draws: SelfDraws::default(),
             })),
         }
     }
@@ -179,6 +185,8 @@ impl WindowInvalidator {
         inner.update_count += 1;
         inner.dirty_views.insert(entity);
         if inner.draw_phase == DrawPhase::None {
+            #[cfg(debug_assertions)]
+            inner.self_draws.mark_dirty(&cx.draw_effects);
             #[cfg(feature = "profiler")]
             let dirty_at = Self::record_frame_dirty(&mut inner);
             let became_dirty = !inner.dirty;
@@ -211,6 +219,8 @@ impl WindowInvalidator {
         inner.dirty = dirty;
         if dirty {
             inner.update_count += 1;
+            #[cfg(debug_assertions)]
+            inner.self_draws.mark_dirty_by_other();
         }
         #[cfg(feature = "profiler")]
         let dirty_at = dirty.then(|| Self::record_frame_dirty(&mut inner));
@@ -247,8 +257,19 @@ impl WindowInvalidator {
         }
     }
 
-    pub fn set_phase(&self, phase: DrawPhase) {
-        self.inner.borrow_mut().draw_phase = phase
+    /// Sets the draw phase, and counts the window in the draws of `cx`. At
+    /// the end of the last draw, the notifies that the draws held run.
+    pub fn set_phase(&self, phase: DrawPhase, cx: &mut App) {
+        let from = mem::replace(&mut self.inner.borrow_mut().draw_phase, phase);
+        let held = cx.draw_effects.change_phase(from, phase);
+        #[cfg(debug_assertions)]
+        if from == DrawPhase::None && phase != DrawPhase::None {
+            let mut inner = self.inner.borrow_mut();
+            inner.self_draws.start_frame(&mut cx.draw_effects);
+        }
+        for entity in held {
+            cx.notify(entity);
+        }
     }
 
     pub fn update_count(&self) -> usize {
@@ -1768,6 +1789,16 @@ pub(crate) enum DrawPhase {
     Prepaint,
     Paint,
     Focus,
+}
+
+impl DrawPhase {
+    /// True in the passes that build the frame: layout, prepaint and paint.
+    pub(crate) fn builds_frame(self) -> bool {
+        match self {
+            Self::Prepaint | Self::Paint => true,
+            Self::None | Self::Focus => false,
+        }
+    }
 }
 
 pub(crate) const PENDING_INPUT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -4442,7 +4473,7 @@ impl Window {
         self.text_system().finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
 
-        self.invalidator.set_phase(DrawPhase::Focus);
+        self.invalidator.set_phase(DrawPhase::Focus, cx);
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
@@ -4496,7 +4527,7 @@ impl Window {
         self.record_entities_accessed(cx);
         self.reset_cursor_style(cx);
         self.refreshing = false;
-        self.invalidator.set_phase(DrawPhase::None);
+        self.invalidator.set_phase(DrawPhase::None, cx);
         // Focus listeners may move focus (e.g. a dock forwarding focus to its active
         // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
         // schedule another frame here to render the new focus state and dispatch the
@@ -4610,7 +4641,7 @@ impl Window {
     }
 
     fn draw_roots(&mut self, cx: &mut App) {
-        self.invalidator.set_phase(DrawPhase::Prepaint);
+        self.invalidator.set_phase(DrawPhase::Prepaint, cx);
         self.tooltip_bounds.take();
 
         self.a11y.sync_active_flag();
@@ -4687,7 +4718,7 @@ impl Window {
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
         let paint_start = Instant::now();
-        self.invalidator.set_phase(DrawPhase::Paint);
+        self.invalidator.set_phase(DrawPhase::Paint, cx);
         root_element.paint(self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -11016,6 +11047,304 @@ mod tests {
             })
             .unwrap();
         assert_eq!(b_focus_count.get(), 1);
+    }
+
+    /// A view that draws its value, and sets it in a focus listener or in
+    /// its prepaint. Only the window tracks the value: no view observes it.
+    struct NotifiedInDraw {
+        focus: FocusHandle,
+        value: Entity<u32>,
+        reads_value: bool,
+        set_in_prepaint: Option<u32>,
+        drawn: Rc<RefCell<Vec<u32>>>,
+    }
+
+    impl Render for NotifiedInDraw {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if self.reads_value {
+                self.drawn.borrow_mut().push(*self.value.read(cx));
+            }
+            let (value, set) = (self.value.clone(), self.set_in_prepaint.take());
+            div().size_full().track_focus(&self.focus).child(
+                canvas(
+                    move |_, _, cx| {
+                        if let Some(set) = set {
+                            value.update(cx, |value, cx| {
+                                *value = set;
+                                cx.notify();
+                            });
+                        }
+                    },
+                    |_, (), _, _| {},
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    /// Opens the view, which reads its value from the first frame when
+    /// `reads_value` is true.
+    fn notified_in_draw(
+        reads_value: bool,
+        cx: &mut TestAppContext,
+    ) -> (crate::WindowHandle<NotifiedInDraw>, Rc<RefCell<Vec<u32>>>) {
+        let drawn = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let drawn = drawn.clone();
+            move |window, cx| {
+                let focus = cx.focus_handle();
+                cx.on_focus(&focus, window, |this: &mut NotifiedInDraw, _, cx| {
+                    this.value.update(cx, |value, cx| {
+                        *value = 1;
+                        cx.notify();
+                    });
+                })
+                .detach();
+                NotifiedInDraw {
+                    focus,
+                    value: cx.new(|_| 0),
+                    reads_value,
+                    set_in_prepaint: None,
+                    drawn,
+                }
+            }
+        });
+        cx.executor().run_until_parked();
+        (window, drawn)
+    }
+
+    /// Sets the value in the prepaint of the next frame. With `first_read`,
+    /// that frame is the first to read the value.
+    fn set_in_prepaint(first_read: bool, cx: &mut TestAppContext) -> Vec<u32> {
+        let (window, drawn) = notified_in_draw(!first_read, cx);
+        window
+            .update(cx, |this, _, cx| {
+                this.reads_value = true;
+                this.set_in_prepaint = Some(2);
+                cx.notify();
+            })
+            .unwrap();
+        cx.executor().run_until_parked();
+        drawn.take()
+    }
+
+    /// Focuses the view. With `first_read`, the frame that runs the focus
+    /// listener is the first to read the value.
+    fn set_in_focus_listener(first_read: bool, cx: &mut TestAppContext) -> Vec<u32> {
+        let (window, drawn) = notified_in_draw(!first_read, cx);
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.executor().run_until_parked();
+        window
+            .update(cx, |this, window, cx| {
+                this.reads_value = true;
+                window.focus(&this.focus, cx);
+            })
+            .unwrap();
+        cx.executor().run_until_parked();
+        drawn.take()
+    }
+
+    #[gpui::test]
+    fn a_notify_in_a_prepaint_draws_the_next_frame(cx: &mut TestAppContext) {
+        assert_eq!(set_in_prepaint(false, cx).last(), Some(&2));
+    }
+
+    #[gpui::test]
+    fn a_notify_in_the_prepaint_of_a_first_read_draws_the_next_frame(cx: &mut TestAppContext) {
+        assert_eq!(set_in_prepaint(true, cx), [0, 2]);
+    }
+
+    #[gpui::test]
+    fn a_notify_in_a_focus_listener_draws_the_next_frame(cx: &mut TestAppContext) {
+        assert_eq!(set_in_focus_listener(false, cx).last(), Some(&1));
+    }
+
+    #[gpui::test]
+    fn a_notify_in_the_focus_listener_of_a_first_read_draws_the_next_frame(
+        cx: &mut TestAppContext,
+    ) {
+        assert_eq!(set_in_focus_listener(true, cx), [0, 1]);
+    }
+
+    /// A view whose first draw notifies its value in its prepaint and
+    /// observes the value in its paint.
+    struct ObservedInPaint {
+        value: Entity<u32>,
+        first: bool,
+        observed: Rc<Cell<u32>>,
+    }
+
+    impl Render for ObservedInPaint {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let first = std::mem::take(&mut self.first);
+            let (notified, observed) = (self.value.clone(), self.value.clone());
+            let count = self.observed.clone();
+            canvas(
+                move |_, _, cx| {
+                    if first {
+                        notified.update(cx, |_, cx| cx.notify());
+                    }
+                },
+                move |_, (), _, cx| {
+                    if first {
+                        let count = count.clone();
+                        cx.observe(&observed, move |_, _| count.set(count.get() + 1))
+                            .detach();
+                    }
+                },
+            )
+            .size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn a_notify_in_a_prepaint_reaches_an_observer_of_the_paint(cx: &mut TestAppContext) {
+        let observed = Rc::new(Cell::new(0));
+        cx.add_window({
+            let observed = observed.clone();
+            move |_, cx| ObservedInPaint {
+                value: cx.new(|_| 0),
+                first: true,
+                observed,
+            }
+        });
+        cx.executor().run_until_parked();
+        assert_eq!(observed.get(), 1);
+    }
+
+    /// A view that draws a copy of its input and writes the copy in its
+    /// prepaint. With `count_up`, the prepaint adds one to the copy in each
+    /// frame. Without it, the prepaint copies the input when it changed.
+    struct CopiedInPrepaint {
+        input: Entity<u32>,
+        copy: Entity<u32>,
+        count_up: bool,
+    }
+
+    impl Render for CopiedInPrepaint {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (input, copy, count_up) = (*self.input.read(cx), self.copy.clone(), self.count_up);
+            let _ = copy.read(cx);
+            canvas(
+                move |_, _, cx| {
+                    copy.update(cx, |copy, cx| {
+                        let next = if count_up { *copy + 1 } else { input };
+                        if *copy != next {
+                            *copy = next;
+                            cx.notify();
+                        }
+                    });
+                },
+                |_, (), _, _| {},
+            )
+            .size_full()
+        }
+    }
+
+    fn copied_in_prepaint(
+        count_up: bool,
+        cx: &mut TestAppContext,
+    ) -> crate::WindowHandle<CopiedInPrepaint> {
+        let window = cx.add_window(move |_, cx| CopiedInPrepaint {
+            input: cx.new(|_| 0),
+            copy: cx.new(|_| 0),
+            count_up,
+        });
+        cx.executor().run_until_parked();
+        window
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    #[should_panic(expected = "a window drew itself in 121 frames in a row")]
+    fn a_window_that_draws_itself_in_a_loop_panics_in_a_debug_build(cx: &mut TestAppContext) {
+        copied_in_prepaint(true, cx);
+    }
+
+    /// A view that writes its value in the prepaint of a frame that the
+    /// test asks for.
+    struct WritesInPrepaint {
+        value: Entity<u32>,
+        write: bool,
+    }
+
+    impl Render for WritesInPrepaint {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (value, write) = (self.value.clone(), std::mem::take(&mut self.write));
+            canvas(
+                move |_, _, cx| {
+                    if write {
+                        value.update(cx, |value, cx| {
+                            *value += 1;
+                            cx.notify();
+                        });
+                    }
+                },
+                |_, (), _, _| {},
+            )
+            .size_full()
+        }
+    }
+
+    /// A view that draws a value.
+    struct ReadsValue {
+        value: Entity<u32>,
+    }
+
+    impl Render for ReadsValue {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let _ = self.value.read(cx);
+            div().size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn a_window_that_draws_the_writes_of_another_window_does_not_panic(cx: &mut TestAppContext) {
+        let value = cx.new(|_| 0);
+        let writer = cx.add_window({
+            let value = value.clone();
+            move |_, _| WritesInPrepaint {
+                value,
+                write: false,
+            }
+        });
+        cx.add_window({
+            let value = value.clone();
+            move |_, _| ReadsValue { value }
+        });
+        cx.executor().run_until_parked();
+        for _ in 0..300 {
+            writer
+                .update(cx, |this, window, _| {
+                    this.write = true;
+                    window.refresh();
+                })
+                .unwrap();
+            cx.executor().run_until_parked();
+        }
+        assert_eq!(value.read_with(cx, |value, _| *value), 300);
+    }
+
+    #[gpui::test]
+    fn a_write_in_each_prepaint_that_a_change_starts_does_not_panic(cx: &mut TestAppContext) {
+        let window = copied_in_prepaint(false, cx);
+        for _ in 0..300 {
+            window
+                .update(cx, |this, _, cx| {
+                    this.input.update(cx, |input, cx| {
+                        *input += 1;
+                        cx.notify();
+                    });
+                })
+                .unwrap();
+            cx.executor().run_until_parked();
+        }
+        let copy = window
+            .update(cx, |this, _, cx| *this.copy.read(cx))
+            .unwrap();
+        assert_eq!(copy, 300);
     }
 
     #[gpui::test]
