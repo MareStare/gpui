@@ -307,9 +307,10 @@ impl Interactivity {
     ) {
         self.mouse_up_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
+                // A release over the element, also during a pointer capture, is not out.
                 if phase == DispatchPhase::Capture
                     && event.button == button
-                    && !hitbox.is_hovered(window)
+                    && !hitbox.id.hit_test(window)
                 {
                     (listener)(event, window, cx);
                 }
@@ -4101,8 +4102,9 @@ pub(crate) fn register_tooltip_mouse_handlers(
     });
 }
 
-/// Shows no tooltip while the pointer is out of the areas that the frame confines the tooltips to
-/// (see [`Window::confine_tooltips`]).
+/// Shows no tooltip while a hitbox captures the pointer, as during a drag, or while the pointer
+/// is out of the areas that the frame confines the tooltips to (see
+/// [`Window::confine_tooltips`]).
 fn when_tooltips_may_show(
     check_is_hovered: Rc<dyn Fn(&Window) -> bool>,
 ) -> Rc<dyn Fn(&Window) -> bool> {
@@ -4885,10 +4887,10 @@ impl ScrollHandle {
 mod tests {
     use super::*;
     use crate::{
-        AnyWindowHandle, AppContext as _, Context, Decorations, EmptyView, EventEmitter, Focusable,
-        GestureTuning, InputEvent, IntoElement, Keystroke, MouseMoveEvent, ScrollDelta,
-        TestAppContext, Tiling, TouchEvent, TouchId, WindowHandle, canvas, deferred, size,
-        util::FluentBuilder as _,
+        AnyWindowHandle, AppContext as _, Context, CursorStyle, Decorations, EmptyView,
+        EventEmitter, Focusable, GestureTuning, InputEvent, IntoElement, Keystroke, MouseMoveEvent,
+        PlatformInput, ScrollDelta, TestAppContext, Tiling, TouchEvent, TouchId, WindowHandle,
+        canvas, deferred, size, util::FluentBuilder as _,
     };
     use std::{cell::Cell, rc::Weak};
 
@@ -5894,6 +5896,16 @@ mod tests {
             .unwrap()
     }
 
+    /// Dispatches `event` and draws the window.
+    fn dispatch(test_app: &mut TestAppContext, window: AnyWindowHandle, event: PlatformInput) {
+        test_app
+            .update_window(window, |_, window, cx| {
+                window.dispatch_event(event, cx);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+    }
+
     fn redraw(test_app: &mut TestAppContext, window: AnyWindowHandle) -> Option<Bounds<Pixels>> {
         test_app.run_until_parked();
         test_app
@@ -6225,6 +6237,354 @@ mod tests {
         // moves into the frame.
         assert_eq!(frame.intersect(&tooltip), tooltip, "{frame:?}");
         assert_eq!(tooltip.bottom(), frame.bottom());
+    }
+
+    #[derive(Clone, Default)]
+    struct PointerProbes {
+        dragging: Rc<Cell<bool>>,
+        slider_hovered: Rc<Cell<bool>>,
+        button_hovered: Rc<Cell<bool>>,
+        presses: Rc<Cell<usize>>,
+        releases_out: Rc<Cell<usize>>,
+        drops: Rc<Cell<usize>>,
+    }
+
+    struct Dragged;
+
+    /// A slider of 100 by 100 px at the origin, with a resize cursor, and a thumb of 20 by 20 px
+    /// at its origin that captures the pointer from a press until `dragging` ends. A button of 40
+    /// by 20 px at x 150, with a pointing hand cursor and a tooltip, that takes drops. A handle of
+    /// 40 by 20 px at x 240 that starts a drag and drop. Their parent counts the presses and the
+    /// releases out of it.
+    struct PointerCaptureView {
+        probes: PointerProbes,
+    }
+
+    impl Render for PointerCaptureView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let PointerProbes {
+                dragging,
+                slider_hovered,
+                button_hovered,
+                presses,
+                releases_out,
+                drops,
+            } = self.probes.clone();
+            let thumb = canvas(
+                {
+                    let dragging = dragging.clone();
+                    move |bounds, window, _| {
+                        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                        if dragging.get() {
+                            window.capture_pointer(hitbox.id);
+                        }
+                        hitbox
+                    }
+                },
+                move |_, hitbox, window, _| {
+                    let press_dragging = dragging.clone();
+                    window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
+                        if phase.bubble() && hitbox.is_hovered(window) {
+                            press_dragging.set(true);
+                            window.capture_pointer(hitbox.id);
+                        }
+                    });
+                    let release_dragging = dragging.clone();
+                    window.on_mouse_event(move |_: &MouseUpEvent, _, _, _| {
+                        release_dragging.set(false)
+                    });
+                    // A move with no held button shows that the release was lost.
+                    window.on_mouse_event(move |event: &MouseMoveEvent, _, _, _| {
+                        if event.pressed_button.is_none() {
+                            dragging.set(false);
+                        }
+                    });
+                },
+            )
+            .size(px(20.));
+            div()
+                .size_full()
+                .flex()
+                .gap(px(50.))
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    presses.set(presses.get() + 1)
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, _| {
+                    releases_out.set(releases_out.get() + 1)
+                })
+                .child(
+                    div()
+                        .id("slider")
+                        .size(px(100.))
+                        .cursor_ew_resize()
+                        .on_hover(move |hovered, _, _| slider_hovered.set(*hovered))
+                        .child(thumb),
+                )
+                .child(
+                    div()
+                        .id("button")
+                        .w(px(40.))
+                        .h(px(20.))
+                        .cursor_pointer()
+                        .on_hover(move |hovered, _, _| button_hovered.set(*hovered))
+                        .on_drop(move |_: &Dragged, _, _| drops.set(drops.get() + 1))
+                        .tooltip(|_, cx| cx.new(|_| TestTooltipView).into()),
+                )
+                .child(
+                    div()
+                        .id("handle")
+                        .w(px(40.))
+                        .h(px(20.))
+                        .on_drag(Dragged, |_, _, _, cx| cx.new(|_| EmptyView)),
+                )
+        }
+    }
+
+    fn pointer_capture_window(
+        test_app: &mut TestAppContext,
+        probes: &PointerProbes,
+    ) -> AnyWindowHandle {
+        let window: AnyWindowHandle = test_app
+            .add_window({
+                let probes = probes.clone();
+                |_, _| PointerCaptureView { probes }
+            })
+            .into();
+        let test_window = test_app.test_window(window);
+        test_window.simulate_hover_status_change(true);
+        test_window.simulate_active_status_change(true);
+        redraw(test_app, window);
+        window
+    }
+
+    fn press(position: Point<Pixels>) -> PlatformInput {
+        press_button(MouseButton::Left, position)
+    }
+
+    fn press_button(button: MouseButton, position: Point<Pixels>) -> PlatformInput {
+        MouseDownEvent {
+            position,
+            button,
+            ..Default::default()
+        }
+        .to_platform_input()
+    }
+
+    fn drag(position: Point<Pixels>) -> PlatformInput {
+        MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        }
+        .to_platform_input()
+    }
+
+    fn release(position: Point<Pixels>) -> PlatformInput {
+        release_button(MouseButton::Left, position)
+    }
+
+    fn release_button(button: MouseButton, position: Point<Pixels>) -> PlatformInput {
+        MouseUpEvent {
+            position,
+            button,
+            ..Default::default()
+        }
+        .to_platform_input()
+    }
+
+    fn cursor(test_app: &TestAppContext) -> CursorStyle {
+        test_app.test_platform().cursor_style()
+    }
+
+    const THUMB: Point<Pixels> = point(px(10.), px(10.));
+    const SLIDER: Point<Pixels> = point(px(60.), px(60.));
+    const BUTTON: Point<Pixels> = point(px(170.), px(10.));
+    const HANDLE: Point<Pixels> = point(px(260.), px(10.));
+
+    #[test]
+    fn a_pointer_capture_hovers_its_hitbox_and_the_ones_beneath() {
+        let mut test_app = TestAppContext::single();
+        let probes = PointerProbes::default();
+        let window = pointer_capture_window(&mut test_app, &probes);
+        let captured_hitbox = |test_app: &mut TestAppContext| {
+            test_app
+                .update_window(window, |_, window, _| window.captured_hitbox())
+                .unwrap()
+        };
+
+        hover(&mut test_app, window, BUTTON);
+        assert!(probes.button_hovered.get());
+        assert_eq!(cursor(&test_app), CursorStyle::PointingHand);
+
+        hover(&mut test_app, window, THUMB);
+        dispatch(&mut test_app, window, press(THUMB));
+        assert_eq!(
+            probes.presses.get(),
+            1,
+            "the parent sees the press that captures"
+        );
+        redraw(&mut test_app, window);
+        dispatch(&mut test_app, window, drag(BUTTON));
+        assert!(
+            !probes.button_hovered.get(),
+            "the thumb captures the pointer"
+        );
+        assert!(
+            probes.slider_hovered.get(),
+            "the slider lies beneath the thumb"
+        );
+        assert_eq!(cursor(&test_app), CursorStyle::ResizeLeftRight);
+        test_app
+            .dispatcher
+            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        assert!(redraw(&mut test_app, window).is_none());
+
+        dispatch(&mut test_app, window, release(BUTTON));
+        assert_eq!(
+            probes.releases_out.get(),
+            0,
+            "the release is inside the parent"
+        );
+        redraw(&mut test_app, window);
+        assert!(probes.button_hovered.get());
+        assert!(!probes.slider_hovered.get());
+        assert_eq!(cursor(&test_app), CursorStyle::PointingHand);
+        hover(&mut test_app, window, BUTTON + point(px(1.), px(0.)));
+        test_app
+            .dispatcher
+            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        assert!(
+            redraw(&mut test_app, window).is_some(),
+            "the button shows its tooltip"
+        );
+
+        // A capture that starts with no press hides the tooltip that shows in its first frame.
+        probes.dragging.set(true);
+        assert!(redraw(&mut test_app, window).is_none());
+        probes.dragging.set(false);
+        redraw(&mut test_app, window);
+        assert_eq!(captured_hitbox(&mut test_app), None);
+
+        // A drag that ends with no mouse up, as a pen stroke that ends by pressure.
+        hover(&mut test_app, window, THUMB);
+        dispatch(&mut test_app, window, press(THUMB));
+        assert!(captured_hitbox(&mut test_app).is_some());
+        probes.dragging.set(false);
+        let dirty = test_app
+            .update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.invalidator.is_dirty()
+            })
+            .unwrap();
+        assert!(dirty, "the end of the capture draws the cached views again");
+        assert_eq!(
+            captured_hitbox(&mut test_app),
+            None,
+            "no element declares the capture in the next frame"
+        );
+        dispatch(&mut test_app, window, drag(BUTTON));
+        assert!(!probes.button_hovered.get(), "the press still holds");
+        hover(&mut test_app, window, BUTTON);
+        assert!(
+            probes.button_hovered.get(),
+            "a move with no held button ends the press"
+        );
+
+        // A release can be lost, as one outside the window. The listeners of the next event
+        // see the hover with no capture.
+        let dispatch_undrawn = |test_app: &mut TestAppContext, event: PlatformInput| {
+            test_app
+                .update_window(window, |_, window, cx| {
+                    window.dispatch_event(event, cx);
+                    (window.captured_hitbox(), probes.button_hovered.get())
+                })
+                .unwrap()
+        };
+        hover(&mut test_app, window, THUMB);
+        dispatch(&mut test_app, window, press(THUMB));
+        let lost_release = MouseMoveEvent {
+            position: BUTTON,
+            ..Default::default()
+        };
+        assert_eq!(
+            dispatch_undrawn(&mut test_app, lost_release.to_platform_input()),
+            (None, true),
+            "a move with no held button ends the capture"
+        );
+        assert_eq!(cursor(&test_app), CursorStyle::PointingHand);
+
+        hover(&mut test_app, window, THUMB);
+        dispatch(&mut test_app, window, press(THUMB));
+        assert_eq!(
+            dispatch_undrawn(&mut test_app, press(BUTTON)).0,
+            None,
+            "a press of the held button ends the capture"
+        );
+        dispatch(&mut test_app, window, release(BUTTON));
+    }
+
+    #[test]
+    fn a_held_mouse_button_hovers_the_hitboxes_under_the_press_and_the_pointer() {
+        let mut test_app = TestAppContext::single();
+        let probes = PointerProbes::default();
+        let window = pointer_capture_window(&mut test_app, &probes);
+
+        hover(&mut test_app, window, SLIDER);
+        dispatch(&mut test_app, window, press(SLIDER));
+        assert!(probes.slider_hovered.get());
+        dispatch(&mut test_app, window, drag(BUTTON));
+        assert!(
+            !probes.button_hovered.get(),
+            "the press is not on the button"
+        );
+        assert!(
+            !probes.slider_hovered.get(),
+            "the pointer is not on the slider"
+        );
+        assert_eq!(cursor(&test_app), CursorStyle::Arrow);
+
+        dispatch(&mut test_app, window, drag(SLIDER + point(px(10.), px(0.))));
+        assert!(probes.slider_hovered.get());
+        assert_eq!(cursor(&test_app), CursorStyle::ResizeLeftRight);
+
+        dispatch(&mut test_app, window, drag(BUTTON));
+        dispatch(
+            &mut test_app,
+            window,
+            press_button(MouseButton::Right, BUTTON),
+        );
+        dispatch(
+            &mut test_app,
+            window,
+            release_button(MouseButton::Right, BUTTON),
+        );
+        redraw(&mut test_app, window);
+        assert!(
+            !probes.button_hovered.get(),
+            "the first held button keeps its press"
+        );
+        dispatch(&mut test_app, window, release(BUTTON));
+        redraw(&mut test_app, window);
+        assert!(probes.button_hovered.get(), "the release ends the press");
+        assert_eq!(cursor(&test_app), CursorStyle::PointingHand);
+    }
+
+    #[test]
+    fn a_drag_and_drop_hovers_the_drop_targets() {
+        let mut test_app = TestAppContext::single();
+        let probes = PointerProbes::default();
+        let window = pointer_capture_window(&mut test_app, &probes);
+
+        hover(&mut test_app, window, HANDLE);
+        dispatch(&mut test_app, window, press(HANDLE));
+        dispatch(&mut test_app, window, drag(BUTTON));
+        assert!(
+            test_app.update(|cx| cx.has_active_drag()),
+            "the drag and drop starts"
+        );
+        dispatch(&mut test_app, window, drag(BUTTON + point(px(1.), px(0.))));
+        dispatch(&mut test_app, window, release(BUTTON));
+        assert_eq!(probes.drops.get(), 1);
     }
 
     struct MouseDownOutOwner {
