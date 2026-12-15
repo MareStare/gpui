@@ -443,6 +443,10 @@ impl MetalRenderer {
         &self.sprite_atlas
     }
 
+    pub fn device(&self) -> &Retained<ProtocolObject<dyn MTLDevice>> {
+        &self.device
+    }
+
     pub fn presents_with_transaction(&self) -> bool {
         self.presents_with_transaction
     }

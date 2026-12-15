@@ -5,7 +5,7 @@
 use std::{ffi::c_void, ptr::NonNull, sync::Arc};
 
 use anyhow::Result;
-use gpui::{DevicePixels, PlatformAtlas, Scene, Size};
+use gpui::{DevicePixels, GpuMemoryReader, PlatformAtlas, Scene, Size};
 use gpui_renderer_wgpu::{NativeRenderer, TextContrast, WgpuWindowRenderer, WindowRenderer, wgpu};
 use objc2::rc::Retained;
 use objc2_quartz_core::CAMetalLayer;
@@ -30,6 +30,10 @@ impl NativeRenderer for MetalRenderer {
 
     fn update_transparency(&mut self, transparent: bool) {
         MetalRenderer::update_transparency(self, transparent);
+    }
+
+    fn gpu_memory_reader(&self) -> Option<GpuMemoryReader> {
+        Some(gpui_renderer_wgpu::metal_reader(self.device()))
     }
 }
 

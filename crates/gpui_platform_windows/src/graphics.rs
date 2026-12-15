@@ -12,7 +12,7 @@ mod unavailable {
 
     use anyhow::Result;
     use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance};
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::{Foundation::HWND, Graphics::Dxgi::IDXGIAdapter3};
 
     #[derive(Clone, Copy)]
     pub(crate) enum GraphicsSession {}
@@ -74,6 +74,10 @@ mod unavailable {
         }
 
         pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
+            match *self {}
+        }
+
+        pub(crate) fn dxgi_adapter(&self) -> Option<IDXGIAdapter3> {
             match *self {}
         }
     }

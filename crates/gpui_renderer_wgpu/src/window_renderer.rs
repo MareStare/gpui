@@ -8,7 +8,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use gpui::{DevicePixels, GpuFailure, PlatformAtlas, Scene, Size};
+use gpui::{DevicePixels, GpuFailure, GpuMemoryReader, PlatformAtlas, Scene, Size};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::renderer_choice::wgpu_requested;
@@ -32,6 +32,10 @@ pub trait NativeRenderer {
     /// Sets whether the window shows what is behind it. The default does nothing, for a
     /// renderer that takes the background at each frame.
     fn update_transparency(&mut self, _transparent: bool) {}
+
+    /// Reads the memory of the process on the GPU of the renderer. `None` when the
+    /// renderer cannot tell it.
+    fn gpu_memory_reader(&self) -> Option<GpuMemoryReader>;
 }
 
 /// The renderer of a window: wgpu, or the native renderer of the platform.
@@ -93,6 +97,14 @@ impl<N: NativeRenderer> WindowRenderer<N> {
         match self {
             Self::Wgpu { renderer, .. } => renderer.renderer().gpu_failure(),
             Self::Native(_) => None,
+        }
+    }
+
+    /// Reads the memory of the process on the GPU of the renderer.
+    pub fn gpu_memory_reader(&self) -> Option<GpuMemoryReader> {
+        match self {
+            Self::Wgpu { renderer, .. } => renderer.renderer().gpu_memory_reader(),
+            Self::Native(renderer) => renderer.gpu_memory_reader(),
         }
     }
 

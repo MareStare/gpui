@@ -2537,6 +2537,10 @@ impl PlatformWindow for MacWindow {
         self.0.lock().renderer.gpu_failure()
     }
 
+    fn gpu_memory_reader(&self) -> Option<gpui::GpuMemoryReader> {
+        self.0.lock().renderer.gpu_memory_reader()
+    }
+
     fn draws_custom_surfaces(&self) -> bool {
         self.0.lock().renderer.draws_custom_surfaces()
     }

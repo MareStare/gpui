@@ -351,6 +351,41 @@ pub struct GpuSpecs {
     pub driver_info: String,
 }
 
+/// The memory that the process uses on the GPU of a renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuMemory {
+    /// In bytes.
+    pub used: u64,
+
+    /// The memory that the system lets the process use on the GPU, in bytes.
+    /// `None` when the driver does not tell it.
+    pub budget: Option<u64>,
+}
+
+/// Reads the [`GpuMemory`] of the GPU of a renderer on any thread. It keeps no GPU
+/// device alive. A reader can give `None` after its renderer makes a new device to
+/// recover from a lost device. Take a new reader then.
+#[derive(Clone)]
+pub struct GpuMemoryReader(std::sync::Arc<dyn Fn() -> Option<GpuMemory> + Send + Sync>);
+
+impl GpuMemoryReader {
+    /// A reader that calls `read` on each read.
+    pub fn new(read: impl Fn() -> Option<GpuMemory> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(read))
+    }
+
+    /// `None` when the driver does not tell the memory.
+    pub fn read(&self) -> Option<GpuMemory> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for GpuMemoryReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GpuMemoryReader")
+    }
+}
+
 /// A GPU error that stays after the renderer of a window dropped its GPU caches
 /// to recover. The renderer keeps trying to recover. The failure ends at the first
 /// frame with no error.

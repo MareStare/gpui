@@ -2318,6 +2318,10 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().renderer.as_ref()?.gpu_failure()
     }
 
+    fn gpu_memory_reader(&self) -> Option<gpui::GpuMemoryReader> {
+        self.borrow().renderer.as_ref()?.gpu_memory_reader()
+    }
+
     fn play_system_bell(&self) {
         let state = self.borrow();
         let surface = if state.surface_state.toplevel().is_some() {

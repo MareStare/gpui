@@ -319,6 +319,11 @@ struct WgpuRendererCore {
     dual_source_blending: bool,
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
+
+    /// `None` when the backend cannot tell the memory.
+    #[cfg(not(target_family = "wasm"))]
+    gpu_memory: Option<gpui::GpuMemoryReader>,
+
     depth_texture: Option<DepthTexture>,
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
@@ -1121,6 +1126,13 @@ impl WgpuRenderer {
         })
     }
 
+    /// Reads the memory of the process on the GPU of the renderer. `None` when the backend
+    /// cannot tell it, and once GPU resources are released.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn gpu_memory_reader(&self) -> Option<gpui::GpuMemoryReader> {
+        self.core()?.gpu_memory.clone()
+    }
+
     /// The largest side of a texture that the device holds. It is `None` once GPU
     /// resources are released.
     pub fn max_texture_size(&self) -> Option<u32> {
@@ -1341,6 +1353,8 @@ impl WgpuRendererCore {
             ],
         });
         let max_texture_size = device.limits().max_texture_dimension_2d;
+        #[cfg(not(target_family = "wasm"))]
+        let gpu_memory = crate::gpu_memory::wgpu_reader(&context.adapter, &device);
 
         Self {
             resources: WgpuResources {
@@ -1364,6 +1378,8 @@ impl WgpuRendererCore {
             dual_source_blending,
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
+            #[cfg(not(target_family = "wasm"))]
+            gpu_memory,
             depth_texture: None,
             target_format,
             max_texture_size,
@@ -2725,6 +2741,10 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         true
     }
 
+    fn gpu_memory_reader(&self) -> Option<gpui::GpuMemoryReader> {
+        self.core.gpu_memory.clone()
+    }
+
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
         self.render(scene, size, true)
     }
@@ -2969,6 +2989,38 @@ mod tests {
     const BLUE: [u8; 4] = [0, 0, 255, 255];
     #[cfg(target_os = "linux")]
     const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+    #[test]
+    fn headless_renderer_reads_the_memory_of_its_gpu() -> anyhow::Result<()> {
+        use gpui::PlatformHeadlessRenderer as _;
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let size = Size {
+            width: gpui::DevicePixels(64),
+            height: gpui::DevicePixels(64),
+        };
+        renderer.render_scene_to_image(&gpui::Scene::default(), size)?;
+        let Some(reader) = renderer.gpu_memory_reader() else {
+            // Dx12 and Metal tell the memory of each adapter. On Linux, Vulkan tells the
+            // memory of each adapter on a PCI bus.
+            let info = &renderer.core.adapter_info;
+            let tells_memory = match info.backend {
+                wgpu::Backend::Dx12 | wgpu::Backend::Metal => true,
+                wgpu::Backend::Vulkan => {
+                    cfg!(target_os = "linux") && !info.device_pci_bus_id.is_empty()
+                }
+                _ => false,
+            };
+            assert!(!tells_memory, "{info:?}");
+            return Ok(());
+        };
+        let memory = reader.read().expect("the driver tells the memory");
+        assert!(memory.used > 0, "{memory:?}");
+        assert!(
+            memory.budget.is_none_or(|budget| budget >= memory.used),
+            "{memory:?}"
+        );
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

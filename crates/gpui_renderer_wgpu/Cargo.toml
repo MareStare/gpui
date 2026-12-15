@@ -51,6 +51,17 @@ wgpu = { workspace = true, features = ["std", "metal", "gles", "vulkan", "wgsl",
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies]
 wgpu = { workspace = true, default-features = true }
 
+# The GPU memory of the process on an adapter.
+[target.'cfg(any(windows, target_os = "linux", target_os = "freebsd"))'.dependencies]
+ash = "0.38"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Graphics_Dxgi"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2.workspace = true
+objc2-metal = { version = "0.3.2", default-features = false, features = ["MTLDevice"] }
+
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys.workspace = true
 web-sys = { workspace = true, features = ["HtmlCanvasElement"] }

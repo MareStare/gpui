@@ -9,6 +9,8 @@ mod cosmic_text_system;
 mod device_retry;
 mod frame_failures;
 #[cfg(not(target_family = "wasm"))]
+mod gpu_memory;
+#[cfg(not(target_family = "wasm"))]
 mod renderer_choice;
 mod wgpu_atlas;
 mod wgpu_context;
@@ -22,6 +24,10 @@ pub use adapter_policy::{AdapterPolicy, set_adapter_policy};
 #[cfg(not(target_family = "wasm"))]
 pub use backend_groups::BackendGroup;
 pub use cosmic_text_system::*;
+#[cfg(windows)]
+pub use gpu_memory::dxgi_reader;
+#[cfg(target_vendor = "apple")]
+pub use gpu_memory::metal_reader;
 pub use wgpu;
 pub use wgpu_atlas::*;
 pub use wgpu_context::*;

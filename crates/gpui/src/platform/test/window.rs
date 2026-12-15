@@ -900,4 +900,8 @@ impl PlatformWindow for TestWindow {
             .as_ref()
             .is_some_and(|renderer| renderer.draws_custom_surfaces())
     }
+
+    fn gpu_memory_reader(&self) -> Option<crate::GpuMemoryReader> {
+        self.0.lock().renderer.as_ref()?.gpu_memory_reader()
+    }
 }

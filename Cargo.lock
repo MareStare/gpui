@@ -2502,6 +2502,7 @@ name = "gpui_renderer_wgpu"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "ash",
  "bytemuck",
  "cosmic-text",
  "criterion",
@@ -2513,6 +2514,8 @@ dependencies = [
  "js-sys",
  "log",
  "naga",
+ "objc2 0.6.5",
+ "objc2-metal 0.3.2",
  "parking_lot",
  "profiling",
  "raw-window-handle",
@@ -2524,6 +2527,7 @@ dependencies = [
  "unicode-segmentation",
  "web-sys",
  "wgpu",
+ "windows 0.62.2",
  "zed-font-kit",
 ]
 

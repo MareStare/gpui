@@ -1137,6 +1137,10 @@ impl PlatformWindow for WindowsWindow {
         self.state.renderer.borrow().gpu_failure()
     }
 
+    fn gpu_memory_reader(&self) -> Option<gpui::GpuMemoryReader> {
+        self.state.renderer.borrow().gpu_memory_reader()
+    }
+
     fn draws_custom_surfaces(&self) -> bool {
         self.state.renderer.borrow().draws_custom_surfaces()
     }

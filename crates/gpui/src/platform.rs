@@ -41,11 +41,11 @@ pub(crate) type PlatformScreenCaptureFrame =
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds, Corners,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
-    FontId, FontMetrics, FontRun, ForegroundExecutor, Global, GlyphId, GpuFailure, GpuSpecs, Hsla,
-    ImageSource, Keymap, LineLayout, MissingGlyphSink, PenApi, PenEvent, Pixels, PlatformGestures,
-    PlatformInput, Point, Priority, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size, SvgRenderer,
-    SystemWindowTab, Task, Window, WindowControlArea, hash, point, px, size,
+    FontId, FontMetrics, FontRun, ForegroundExecutor, Global, GlyphId, GpuFailure, GpuMemoryReader,
+    GpuSpecs, Hsla, ImageSource, Keymap, LineLayout, MissingGlyphSink, PenApi, PenEvent, Pixels,
+    PlatformGestures, PlatformInput, Point, Priority, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size,
+    SvgRenderer, SystemWindowTab, Task, Window, WindowControlArea, hash, point, px, size,
 };
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
@@ -1571,6 +1571,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         None
     }
 
+    /// Reads the GPU memory of the renderer of the window. `None` when the
+    /// renderer cannot tell it.
+    fn gpu_memory_reader(&self) -> Option<GpuMemoryReader> {
+        None
+    }
+
     /// Whether the renderer of the window draws custom surfaces.
     fn draws_custom_surfaces(&self) -> bool {
         false
@@ -1658,6 +1664,12 @@ pub trait PlatformHeadlessRenderer {
     /// Whether the renderer draws the custom surfaces of a scene.
     fn draws_custom_surfaces(&self) -> bool {
         false
+    }
+
+    /// Reads the GPU memory of the renderer. `None` when the renderer cannot
+    /// tell it.
+    fn gpu_memory_reader(&self) -> Option<GpuMemoryReader> {
+        None
     }
 
     /// Render a scene to an offscreen target without reading the result back.

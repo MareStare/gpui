@@ -54,8 +54,8 @@ use windows::{
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
-                IDXGISwapChain1,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIAdapter3, IDXGIDevice,
+                IDXGIFactory6, IDXGISwapChain1,
             },
         },
     },
@@ -900,6 +900,13 @@ impl D3D11Renderer {
             return Ok(());
         }
         Ok(())
+    }
+
+    /// The adapter of the renderer, which reports the memory of the process on the
+    /// GPU. `None` while the renderer has no devices, or when the adapter is older
+    /// than DXGI 1.4.
+    pub fn dxgi_adapter(&self) -> Option<IDXGIAdapter3> {
+        self.devices.as_ref()?.adapter.cast().ok()
     }
 
     /// Returns the specifications of the GPU used by this renderer.
