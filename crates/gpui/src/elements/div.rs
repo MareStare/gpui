@@ -816,6 +816,17 @@ pub trait InteractiveElement: Sized {
         self
     }
 
+    /// Makes this element and the elements inside it inert to the focus,
+    /// as the HTML `inert` attribute does for the focus: they are no tab
+    /// stops, and neither a press nor the keys reach them through the
+    /// focus. To the focus, they are as if they did not draw, so a focused
+    /// element that turns inert loses the focus. The pointer still reaches
+    /// them.
+    fn focus_inert(mut self) -> Self {
+        self.interactivity().focus_inert = true;
+        self
+    }
+
     /// Set whether this element is a tab stop.
     ///
     /// When false, the element remains in tab-index order but cannot be reached via keyboard navigation.
@@ -2331,6 +2342,7 @@ pub struct Interactivity {
     pub(crate) tab_group: bool,
     pub(crate) tab_wrap: bool,
     pub(crate) tab_stop: bool,
+    pub(crate) focus_inert: bool,
 
     pub(crate) a11y_action_listeners:
         Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
@@ -2347,6 +2359,13 @@ pub struct Interactivity {
 }
 
 impl Interactivity {
+    /// The focus handle of the element, unless the element is inert to the
+    /// focus.
+    fn live_focus_handle(&self, window: &Window) -> Option<&FocusHandle> {
+        let inert = self.focus_inert || window.focus_inert();
+        self.tracked_focus_handle.as_ref().filter(|_| !inert)
+    }
+
     /// Layout this element according to this interactivity state's configured styles
     pub fn request_layout(
         &mut self,
@@ -2434,7 +2453,8 @@ impl Interactivity {
                 }
 
                 let style = self.compute_style_internal(None, element_state.as_mut(), window, cx);
-                let layout_id = f(style, window, cx);
+                let layout_id =
+                    window.with_focus_inert(self.focus_inert, |window| f(style, window, cx));
                 (layout_id, element_state)
             },
         )
@@ -2465,7 +2485,7 @@ impl Interactivity {
             },
         );
 
-        if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
+        if let Some(focus_handle) = self.live_focus_handle(window) {
             window.set_focus_handle(focus_handle, cx);
 
             if window.a11y.is_active() {
@@ -2502,8 +2522,7 @@ impl Interactivity {
 
                 // The element to reveal asks its scroll containers to show it.
                 if window.focus_reveal().is_some_and(|reveal| {
-                    self.tracked_focus_handle
-                        .as_ref()
+                    self.live_focus_handle(window)
                         .is_some_and(|focus| focus.id == reveal)
                 }) {
                     let reach = style
@@ -2556,7 +2575,9 @@ impl Interactivity {
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, &style, window, cx);
                             let result = window.with_element_opacity(style.opacity, |window| {
-                                f(&style, scroll_offset, hitbox, window, cx)
+                                window.with_focus_inert(self.focus_inert, |window| {
+                                    f(&style, scroll_offset, hitbox, window, cx)
+                                })
                             });
                             (result, element_state)
                         },
@@ -2704,7 +2725,7 @@ impl Interactivity {
                                         // sibling groups every container would then sort ahead of
                                         // every item, and `focus_next` from a container would jump
                                         // to the first item in the whole window instead of its own.
-                                        if let Some(focus_handle) = &self.tracked_focus_handle {
+                                        if let Some(focus_handle) = self.live_focus_handle(window) {
                                             window.next_frame.tab_stops.insert(focus_handle);
                                         }
                                         if let Some(hitbox) = hitbox {
@@ -2760,7 +2781,9 @@ impl Interactivity {
                                             }
                                         }
 
-                                        f(&style, window, cx);
+                                        window.with_focus_inert(self.focus_inert, |window| {
+                                            f(&style, window, cx)
+                                        });
 
                                         if let Some(_hitbox) = hitbox {
                                             #[cfg(any(feature = "inspector", debug_assertions))]
@@ -2919,7 +2942,7 @@ impl Interactivity {
         // If this element can be focused, register a mouse down listener
         // that will automatically transfer focus when hitting the element.
         // This behavior can be suppressed by using `cx.prevent_default()`.
-        if let Some(focus_handle) = self.tracked_focus_handle.clone() {
+        if let Some(focus_handle) = self.live_focus_handle(window).cloned() {
             let hitbox = hitbox.clone();
             window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble
@@ -3574,7 +3597,7 @@ impl Interactivity {
         let mut style = Style::default();
         style.refine(&self.base_style);
 
-        if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
+        if let Some(focus_handle) = self.live_focus_handle(window) {
             if let Some(in_focus_style) = self.in_focus_style.as_ref()
                 && focus_handle.within_focused(window, cx)
             {
@@ -3755,7 +3778,7 @@ impl Interactivity {
         if !self.click_listeners.is_empty() {
             node.add_action(accesskit::Action::Click);
         }
-        if self.tracked_focus_handle.is_some() || self.focusable {
+        if (self.tracked_focus_handle.is_some() || self.focusable) && !self.focus_inert {
             node.add_action(accesskit::Action::Focus);
         }
         for (action, _) in &self.a11y_action_listeners {
@@ -4777,7 +4800,7 @@ mod tests {
     use crate::{
         AnyWindowHandle, AppContext as _, Context, Decorations, EmptyView, EventEmitter, Focusable,
         GestureTuning, InputEvent, IntoElement, Keystroke, MouseMoveEvent, ScrollDelta,
-        TestAppContext, Tiling, TouchEvent, TouchId, WindowHandle, canvas, size,
+        TestAppContext, Tiling, TouchEvent, TouchId, WindowHandle, canvas, deferred, size,
         util::FluentBuilder as _,
     };
     use std::{cell::Cell, rc::Weak};
@@ -6583,6 +6606,151 @@ mod tests {
 
         assert_eq!(after_last, Some(first.id));
         assert_eq!(before_first, Some(last.id));
+    }
+
+    /// Where the middle stop of [`InertStops`] takes the inert mark.
+    #[derive(Clone, Copy, Debug)]
+    enum Inert {
+        No,
+        Parent,
+        Own,
+        DeferredInParent,
+    }
+
+    /// Three tab stops of 50 px in a column. The middle one takes the
+    /// inert mark at `inert`. It counts the keys that reach it, and grows
+    /// to 80 px wide while it has the focus. It is the one button of the
+    /// a11y tree.
+    struct InertStops {
+        stops: [FocusHandle; 3],
+        inert: Rc<Cell<Inert>>,
+        keys: Rc<Cell<usize>>,
+        width: Rc<Cell<Pixels>>,
+    }
+
+    impl Render for InertStops {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let stop = |handle: &FocusHandle| div().size(px(50.)).track_focus(handle);
+            let keys = Rc::clone(&self.keys);
+            let middle = stop(&self.stops[1])
+                .id("middle")
+                .role(accesskit::Role::Button)
+                .focus(|style| style.w(px(80.)))
+                .on_key_down(move |_, _, _| keys.set(keys.get() + 1));
+            let middle = match self.inert.get() {
+                Inert::No => div().child(middle),
+                Inert::Parent => div().focus_inert().child(middle),
+                Inert::Own => div().child(middle.focus_inert()),
+                Inert::DeferredInParent => div().focus_inert().child(deferred(middle)),
+            };
+            let width = Rc::clone(&self.width);
+            let middle = middle.on_children_prepainted(move |bounds, _, _| {
+                width.set(bounds[0].size.width);
+            });
+            div()
+                .child(stop(&self.stops[0]))
+                .child(middle)
+                .child(stop(&self.stops[2]))
+        }
+    }
+
+    /// Tab, a press and the keys skip an inert stop: a stop inside an inert
+    /// element, an inert stop, and a stop that defers its draw from inside
+    /// an inert element. A focused stop that turns inert loses the focus,
+    /// its keys and its focus style, and offers no focus to assistive tech.
+    #[test]
+    fn the_focus_skips_an_inert_element() {
+        for shape in [Inert::Parent, Inert::Own, Inert::DeferredInParent] {
+            the_focus_skips_an_inert_stop(shape);
+        }
+    }
+
+    fn the_focus_skips_an_inert_stop(shape: Inert) {
+        let mut cx = TestAppContext::single();
+        let stops = cx.update(|cx| [(); 3].map(|()| cx.focus_handle().tab_stop(true)));
+        let (inert, keys) = (Rc::new(Cell::new(Inert::No)), Rc::new(Cell::new(0)));
+        let width = Rc::new(Cell::new(px(0.)));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let (stops, inert, keys) = (stops.clone(), Rc::clone(&inert), Rc::clone(&keys));
+                let width = Rc::clone(&width);
+                move |_, _| InertStops {
+                    stops,
+                    inert,
+                    keys,
+                    width,
+                }
+            })
+            .into();
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        };
+        let focused = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| window.focused(cx).map(|h| h.id))
+                .unwrap()
+        };
+        let offers_focus = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, _| {
+                let update = window.a11y.last_tree_update().unwrap();
+                let (_, button) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == accesskit::Role::Button)
+                    .unwrap();
+                button.supports_action(accesskit::Action::Focus)
+            })
+            .unwrap()
+        };
+        cx.update_window(window, |_, window, _| window.a11y.connect())
+            .unwrap();
+        draw(&mut cx);
+        focus_and_draw(&mut cx, window, &stops[1]);
+        assert!(offers_focus(&mut cx), "a live stop offers the focus");
+        key_down(&mut cx, window, "a");
+        assert_eq!(keys.get(), 1, "the keys reach a live stop");
+        assert_eq!(width.get(), px(80.), "a live stop draws its focus style");
+
+        inert.set(shape);
+        cx.update_window(window, |_, window, _| window.refresh())
+            .unwrap();
+        draw(&mut cx);
+        key_down(&mut cx, window, "a");
+        assert_eq!(keys.get(), 1, "{shape:?}: the keys skip an inert stop");
+        assert_eq!(width.get(), px(50.), "{shape:?}: it draws no focus style");
+        assert!(!offers_focus(&mut cx), "{shape:?}: it offers no focus");
+
+        focus_and_draw(&mut cx, window, &stops[0]);
+        cx.update_window(window, |_, window, cx| window.focus_next(cx))
+            .unwrap();
+        assert_eq!(
+            focused(&mut cx),
+            Some(stops[2].id),
+            "{shape:?}: Tab skips it"
+        );
+        cx.update_window(window, |_, window, cx| window.focus_prev(cx))
+            .unwrap();
+        assert_eq!(focused(&mut cx), Some(stops[0].id));
+
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: point(px(10.), px(60.)),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            focused(&mut cx),
+            Some(stops[0].id),
+            "{shape:?}: a press skips it"
+        );
     }
 
     /// A list of three rows of 40 px that shows 50 px, and a list after it.
