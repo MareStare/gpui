@@ -86,6 +86,7 @@ pub struct WindowsWindowState {
     pub display: Cell<WindowsDisplay>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+    pub(crate) pen: crate::pen::WindowPen,
     fullscreen: Cell<Option<StyleAndBounds>>,
     initial_placement: Cell<Option<WindowOpenStatus>>,
     hwnd: HWND,
@@ -125,6 +126,7 @@ impl WindowsWindowState {
         min_size: Option<Size<Pixels>>,
         appearance: WindowAppearance,
         draw_coordinator: Rc<DrawCoordinator>,
+        pen_api: Rc<crate::pen::PenApiState>,
     ) -> Result<Self> {
         let scale_factor = {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
@@ -192,6 +194,7 @@ impl WindowsWindowState {
             initial_placement: Cell::new(initial_placement),
             hwnd,
             draw_coordinator,
+            pen: crate::pen::WindowPen::new(hwnd, pen_api),
             direct_manipulation,
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
@@ -286,6 +289,7 @@ impl WindowsWindowInner {
             context.min_size,
             context.appearance,
             context.draw_coordinator.clone(),
+            context.pen_api.clone(),
         )?;
 
         Ok(Rc::new(Self {
@@ -440,6 +444,7 @@ struct WindowCreateContext {
     windows_build_number: u32,
     graphics: GraphicsSession,
     draw_coordinator: Rc<DrawCoordinator>,
+    pen_api: Rc<crate::pen::PenApiState>,
     parent_hwnd: Option<HWND>,
 }
 
@@ -468,6 +473,7 @@ impl WindowsWindow {
             windows_build_number,
             graphics,
             draw_coordinator,
+            pen_api,
         } = creation_info;
         register_window_class(icon);
         let parent_hwnd = if params.kind == WindowKind::Dialog {
@@ -553,6 +559,7 @@ impl WindowsWindow {
             windows_build_number,
             graphics,
             draw_coordinator,
+            pen_api,
             parent_hwnd,
         };
         let creation_result = unsafe {
@@ -995,6 +1002,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
         self.state.callbacks.input.set(Some(callback));
+    }
+
+    fn on_pen(&self, callback: Box<dyn FnMut(PenEvent)>) {
+        self.state.pen.listen(callback);
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {

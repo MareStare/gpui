@@ -11,12 +11,14 @@ mod events;
 mod graphics;
 mod image_cursor;
 mod keyboard;
+mod pen;
 mod platform;
 mod system_notifications;
 mod system_settings;
 mod util;
 mod vsync;
 mod window;
+mod wintab;
 mod wrapper;
 
 pub(crate) use clipboard::*;

@@ -55,9 +55,9 @@ use crate::{
     BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, CursorStyle, DispatchPhase,
     DisplayChanges, DisplayEvent, DisplayId, EventEmitter, ExternalDragPayload, FocusHandle,
     FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId,
-    Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptError, PathPromptOptions, Pixels, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
-    PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
+    Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptError, PathPromptOptions, PenApi, Pixels,
+    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode,
+    Priority, PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
     RenderablePromptHandle, Reservation, ScreenCaptureSource, SharedString, SubscriberSet,
     Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
     TextRenderingMode, TextSystem, ThermalState, Window, WindowAppearance, WindowButtonLayout,
@@ -2451,6 +2451,13 @@ impl App {
     /// reactivated.
     pub fn set_activation_policy(&mut self, policy: ActivationPolicy) {
         self.platform.set_activation_policy(policy);
+    }
+
+    /// Picks the system API that gives the pen events of all windows, see
+    /// [`Window::on_pen`]. The pen of each window leaves. Only Windows has
+    /// more than one API: the other platforms ignore the choice.
+    pub fn set_pen_api(&mut self, api: PenApi) {
+        self.platform.set_pen_api(api);
     }
 
     /// Returns the SVG renderer used by the application.

@@ -101,6 +101,9 @@ pub(crate) struct WindowsPlatformState {
     /// Shared with each window to coordinate draws across windows on the UI
     /// thread; see [`DrawCoordinator`].
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+    /// Shared with each window, so a window reads the pen API on each pen
+    /// message.
+    pub(crate) pen_api: Rc<crate::pen::PenApiState>,
     graphics: RefCell<Option<GraphicsSession>>,
     low_power_mode_enabled: Cell<bool>,
     reduce_motion: Cell<Option<bool>>,
@@ -135,6 +138,7 @@ impl WindowsPlatformState {
             current_cursor_image: RefCell::default(),
             cursor_visible: Arc::new(AtomicBool::new(true)),
             draw_coordinator: Rc::new(DrawCoordinator::new()),
+            pen_api: Rc::default(),
             graphics: RefCell::new(None),
             low_power_mode_enabled: Cell::new(false),
             reduce_motion: Cell::new(crate::system_settings::reduce_motion()),
@@ -347,6 +351,7 @@ impl WindowsPlatform {
             windows_build_number: self.windows_build_number,
             graphics,
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
+            pen_api: self.inner.state.pen_api.clone(),
         })
     }
 
@@ -1068,6 +1073,13 @@ impl Platform for WindowsPlatform {
         }
     }
 
+    fn set_pen_api(&self, api: PenApi) {
+        self.inner.state.pen_api.set(api);
+        // Each window applies the change in its own message, so that the pen
+        // callbacks run outside of the update of the app that called this.
+        self.post_message(WM_GPUI_PEN_API_CHANGED, WPARAM(0), LPARAM(0));
+    }
+
     fn is_cursor_visible(&self) -> bool {
         self.inner.state.cursor_visible.load(Ordering::Relaxed)
     }
@@ -1621,6 +1633,8 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) graphics: GraphicsSession,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+    /// Shared with [`WindowsPlatformState::pen_api`] and every other window.
+    pub(crate) pen_api: Rc<crate::pen::PenApiState>,
 }
 
 struct PlatformWindowCreateContext {
