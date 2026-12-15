@@ -3744,6 +3744,13 @@ impl Window {
         self.rendered_frame.scene.underlines.clone()
     }
 
+    /// Returns the shadows in the most recently rendered frame's scene. Like the quads, their
+    /// bounds are in scaled pixels and are not clipped.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_shadows(&self) -> Vec<Shadow> {
+        self.rendered_frame.scene.shadows.clone()
+    }
+
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
         self.platform_window.resize(size);
@@ -9818,6 +9825,37 @@ mod tests {
             .update(cx, |_, window, _| window.bounds().size)
             .unwrap();
         assert_eq!(opened_size, new_size);
+    }
+
+    struct ShadowedBox;
+
+    impl Render for ShadowedBox {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().child(
+                div()
+                    .absolute()
+                    .left(px(40.))
+                    .top(px(30.))
+                    .size(px(20.))
+                    .shadow(vec![crate::BoxShadow::new(px(2.), px(3.), crate::red())]),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_painted_shadows_give_the_shadows_of_the_frame(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| ShadowedBox);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            let shadows = window.painted_shadows();
+            assert_eq!(shadows.len(), 1);
+            let shadow = &shadows[0];
+            assert_eq!(shadow.color, crate::red());
+            let bounds = Bounds::new(point(px(42.), px(33.)), size(px(20.), px(20.)));
+            assert_eq!(shadow.shape_bounds, bounds.scale(scale));
+        })
+        .unwrap();
     }
 
     #[gpui::test]
