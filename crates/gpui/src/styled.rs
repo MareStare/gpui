@@ -1,9 +1,9 @@
 use crate::{
     AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle, DefiniteLength,
     Display, Em, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
-    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, SharedString,
-    StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement,
-    UnderlineStyle, WhiteSpace, px, relative, rems,
+    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, Outline,
+    SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
+    TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 pub use gpui_macros::{
     border_style_methods, box_shadow_style_methods, cursor_style_methods, margin_style_methods,
@@ -751,6 +751,13 @@ pub trait Styled: Sized {
     /// `em` once, at the font size of the element that sets it.
     fn letter_spacing(mut self, spacing: Em) -> Self {
         self.text_style().letter_spacing = Some(spacing);
+        self
+    }
+
+    /// Sets the outline of this element: a line around its box that takes
+    /// no space in the layout.
+    fn outline(mut self, outline: Outline) -> Self {
+        self.style().outline = Some(outline);
         self
     }
 

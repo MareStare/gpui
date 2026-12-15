@@ -347,7 +347,7 @@ impl PathBuilder {
             return Ok(Vec::new());
         };
 
-        let mut output = Outline::default();
+        let mut output = PathOutline::default();
         let at = |p: tiny_skia_path::Point| point(p.x, p.y);
         for segment in outline.segments() {
             match segment {
@@ -365,7 +365,7 @@ impl PathBuilder {
 
     /// Convert a lyon path into a fill, closing every subpath.
     fn fill_outline(path: &lyon_path::Path) -> Result<Vec<PathCurve>, Error> {
-        let mut output = Outline::default();
+        let mut output = PathOutline::default();
         let at = |p: lyon_path::math::Point| point(p.x, p.y);
         for event in path.iter() {
             match event {
@@ -411,14 +411,14 @@ impl Path {
 
 /// A path's contours as monotone curves, collected by [`PathBuilder`].
 #[derive(Default)]
-pub(crate) struct Outline {
+pub(crate) struct PathOutline {
     curves: Vec<PathCurve>,
     start: Point<f32>,
     current: Point<f32>,
     non_finite: bool,
 }
 
-impl Outline {
+impl PathOutline {
     /// Whether segments through these points can be added.
     fn accepts(&mut self, points: &[Point<f32>]) -> bool {
         self.non_finite |= !points
