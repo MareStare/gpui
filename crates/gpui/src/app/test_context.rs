@@ -1083,12 +1083,10 @@ impl VisualTestContext {
         self.simulate_window_scale_factor_change(self.window, scale_factor)
     }
 
-    /// Returns the bounds of the element with the given debug selector.
-    ///
-    /// Returns `None` in builds without `debug_assertions`, which don't record
-    /// selectors; see [`crate::InteractiveElement::debug_selector`].
-    pub fn debug_bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
-        self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
+    /// Returns the bounds of the element with the given debug selector. See
+    /// [`Window::debug_bounds`].
+    pub fn debug_bounds(&mut self, selector: &str) -> Option<Bounds<Pixels>> {
+        self.update(|window, _| window.debug_bounds(selector))
     }
 
     /// Simulates a screen reader connecting to this window.

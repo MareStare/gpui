@@ -3737,6 +3737,16 @@ impl Window {
         &self.rendered_frame.scene
     }
 
+    /// Returns the bounds of the element with the given debug selector in the most recently
+    /// rendered frame.
+    ///
+    /// Returns `None` in builds without `debug_assertions`, which don't record
+    /// selectors; see [`crate::InteractiveElement::debug_selector`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn debug_bounds(&self, selector: &str) -> Option<Bounds<Pixels>> {
+        self.rendered_frame.debug_bounds.get(selector).copied()
+    }
+
     /// Returns the quads of the most recently rendered frame, so tests can assert on
     /// painted output without rasterizing the frame. Each quad is the one that its element
     /// painted, before the scene splits it into an interior and border strips. Quad bounds

@@ -7373,16 +7373,15 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
 
-        let mut bounds = |selector: &'static str| {
-            cx.update_window(window.into(), |_, window, _| {
-                window.rendered_frame.debug_bounds.get(selector).copied()
-            })
-            .unwrap()
-            .unwrap_or_else(|| panic!("{selector} was not rendered"))
+        let mut bounds = |index: usize| {
+            let selector = format!("cell-{index}");
+            cx.update_window(window.into(), |_, window, _| window.debug_bounds(&selector))
+                .unwrap()
+                .unwrap_or_else(|| panic!("{selector} was not rendered"))
         };
 
-        assert_eq!(bounds("cell-0").origin.x, px(0.));
-        assert_eq!(bounds("cell-1").origin.x, px(100.));
-        assert_eq!(bounds("cell-2").origin.x, px(300.));
+        assert_eq!(bounds(0).origin.x, px(0.));
+        assert_eq!(bounds(1).origin.x, px(100.));
+        assert_eq!(bounds(2).origin.x, px(300.));
     }
 }
