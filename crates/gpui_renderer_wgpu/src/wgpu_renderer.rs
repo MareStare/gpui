@@ -7,6 +7,7 @@ use gpui::{
     Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
+use itertools::Itertools as _;
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -137,6 +138,61 @@ struct WgpuPipelines {
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
+}
+
+/// The parts in which the render pipelines of the renderer differ.
+#[derive(Clone, Copy)]
+struct PipelineDesc<'a> {
+    name: &'static str,
+    vs_entry: &'static str,
+    fs_entry: &'static str,
+    data_layout: &'a wgpu::BindGroupLayout,
+    texture_layout: Option<&'a wgpu::BindGroupLayout>,
+    topology: wgpu::PrimitiveTopology,
+    blend: Option<wgpu::BlendState>,
+    write_mask: wgpu::ColorWrites,
+    depth_write: bool,
+    module: &'a wgpu::ShaderModule,
+}
+
+/// Runs each spawned closure on its own thread. A backend can compile the shaders of a
+/// pipeline on the thread that creates it, e.g. DX12 runs naga and the HLSL compiler there.
+#[cfg(not(target_family = "wasm"))]
+mod parallel {
+    pub(super) use std::thread::{ScopedJoinHandle as Handle, scope};
+}
+
+/// Runs each spawned closure at once: the web has no threads that share a device.
+#[cfg(target_family = "wasm")]
+mod parallel {
+    use std::marker::PhantomData;
+
+    pub(super) struct Scope;
+
+    pub(super) struct Handle<'scope, T>(T, PhantomData<&'scope ()>);
+
+    impl Scope {
+        pub(super) fn spawn<'scope, T>(&'scope self, run: impl FnOnce() -> T) -> Handle<'scope, T> {
+            Handle(run(), PhantomData)
+        }
+    }
+
+    impl<T> Handle<'_, T> {
+        pub(super) fn join(self) -> std::thread::Result<T> {
+            Ok(self.0)
+        }
+    }
+
+    pub(super) fn scope<R>(run: impl FnOnce(&Scope) -> R) -> R {
+        run(&Scope)
+    }
+}
+
+/// Waits for a spawned closure, and panics with its panic.
+fn join<T>(handle: parallel::Handle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -828,47 +884,36 @@ impl WgpuRendererCore {
             wgpu::BlendState::ALPHA_BLENDING
         };
 
-        let color_target = wgpu::ColorTargetState {
-            format: surface_format,
-            blend: Some(blend_mode),
-            write_mask: wgpu::ColorWrites::ALL,
-        };
-
-        let create_pipeline = |name: &str,
-                               vs_entry: &str,
-                               fs_entry: &str,
-                               globals_layout: &wgpu::BindGroupLayout,
-                               data_layout: &wgpu::BindGroupLayout,
-                               texture_layout: Option<&wgpu::BindGroupLayout>,
-                               topology: wgpu::PrimitiveTopology,
-                               color_targets: &[Option<wgpu::ColorTargetState>],
-                               depth_write_enabled: bool,
-                               module: &wgpu::ShaderModule| {
-            let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
-            bind_group_layouts.extend(texture_layout.map(Some));
+        let create_pipeline = |desc: &PipelineDesc<'_>| {
+            let mut bind_group_layouts = vec![Some(&layouts.globals), Some(desc.data_layout)];
+            bind_group_layouts.extend(desc.texture_layout.map(Some));
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(&format!("{name}_layout")),
+                label: Some(&format!("{}_layout", desc.name)),
                 bind_group_layouts: &bind_group_layouts,
                 immediate_size: 0,
             });
 
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(name),
+                label: Some(desc.name),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some(vs_entry),
+                    module: desc.module,
+                    entry_point: Some(desc.vs_entry),
                     buffers: &[],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some(fs_entry),
-                    targets: color_targets,
+                    module: desc.module,
+                    entry_point: Some(desc.fs_entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: desc.blend,
+                        write_mask: desc.write_mask,
+                    })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
-                    topology,
+                    topology: desc.topology,
                     strip_index_format: None,
                     front_face: wgpu::FrontFace::Ccw,
                     cull_mode: None,
@@ -878,7 +923,7 @@ impl WgpuRendererCore {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(depth_write_enabled),
+                    depth_write_enabled: Some(desc.depth_write),
                     depth_compare: Some(wgpu::CompareFunction::Greater),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
@@ -889,160 +934,98 @@ impl WgpuRendererCore {
             })
         };
 
-        let quads = create_pipeline(
-            "quads",
-            "vs_quad",
-            "fs_quad",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let opaque_quads = create_pipeline(
-            "opaque_quads",
-            "vs_opaque_quad",
-            "fs_opaque_quad",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(wgpu::ColorTargetState {
-                format: surface_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            true,
-            &shader_module,
-        );
-
-        let shadows = create_pipeline(
-            "shadows",
-            "vs_shadow",
-            "fs_shadow",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let path_tiles = create_pipeline(
-            "path_tiles",
-            "vs_path_tile",
-            "fs_path_tile",
-            &layouts.globals,
-            &layouts.path_tiles,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let underlines = create_pipeline(
-            "underlines",
-            "vs_underline",
-            "fs_underline",
-            &layouts.globals,
-            &layouts.instances,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let mono_sprites = create_pipeline(
-            "mono_sprites",
-            "vs_mono_sprite",
-            "fs_mono_sprite",
-            &layouts.globals,
-            &layouts.instances,
-            Some(&layouts.texture),
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
-
-        let subpixel_sprites = if let Some(subpixel_module) = &subpixel_shader_module {
-            let subpixel_blend = wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Src1,
-                    dst_factor: wgpu::BlendFactor::OneMinusSrc1,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                    operation: wgpu::BlendOperation::Add,
-                },
-            };
-
-            Some(create_pipeline(
-                "subpixel_sprites",
-                "vs_mono_sprite",
-                "fs_subpixel_sprite",
-                &layouts.globals,
-                &layouts.instances,
-                Some(&layouts.texture),
-                wgpu::PrimitiveTopology::TriangleStrip,
-                &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(subpixel_blend),
-                    write_mask: wgpu::ColorWrites::COLOR,
-                })],
-                false,
-                subpixel_module,
-            ))
-        } else {
-            None
+        let desc = |name, vs_entry, fs_entry| PipelineDesc {
+            name,
+            vs_entry,
+            fs_entry,
+            data_layout: &layouts.instances,
+            texture_layout: None,
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            blend: Some(blend_mode),
+            write_mask: wgpu::ColorWrites::ALL,
+            depth_write: false,
+            module: &shader_module,
+        };
+        let subpixel_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Src1,
+                dst_factor: wgpu::BlendFactor::OneMinusSrc1,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
         };
 
-        let poly_sprites = create_pipeline(
-            "poly_sprites",
-            "vs_poly_sprite",
-            "fs_poly_sprite",
-            &layouts.globals,
-            &layouts.instances,
-            Some(&layouts.texture),
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
-            false,
-            &shader_module,
-        );
+        // Each pipeline has its own entry points. On DX12 with FXC, two threads must not
+        // create pipelines from the same shader stage at the same time:
+        // https://github.com/gfx-rs/wgpu/issues/10547
+        let entries = RefCell::new(Vec::new());
+        let create_pipeline = &create_pipeline;
+        parallel::scope(|scope| {
+            let spawn = |desc| {
+                // The pattern gives `desc` its type. A type annotation on the parameter
+                // would make the closure generic over the lifetime of `desc`.
+                let PipelineDesc {
+                    vs_entry, fs_entry, ..
+                } = desc;
+                entries.borrow_mut().extend([vs_entry, fs_entry]);
+                scope.spawn(move || create_pipeline(&desc))
+            };
+            let quads = spawn(desc("quads", "vs_quad", "fs_quad"));
+            let opaque_quads = spawn(PipelineDesc {
+                blend: None,
+                depth_write: true,
+                ..desc("opaque_quads", "vs_opaque_quad", "fs_opaque_quad")
+            });
+            let shadows = spawn(desc("shadows", "vs_shadow", "fs_shadow"));
+            let path_tiles = spawn(PipelineDesc {
+                data_layout: &layouts.path_tiles,
+                ..desc("path_tiles", "vs_path_tile", "fs_path_tile")
+            });
+            let underlines = spawn(desc("underlines", "vs_underline", "fs_underline"));
+            let mono_sprites = spawn(PipelineDesc {
+                texture_layout: Some(&layouts.texture),
+                ..desc("mono_sprites", "vs_mono_sprite", "fs_mono_sprite")
+            });
+            let subpixel_sprites = subpixel_shader_module.as_ref().map(|module| {
+                spawn(PipelineDesc {
+                    texture_layout: Some(&layouts.texture),
+                    blend: Some(subpixel_blend),
+                    write_mask: wgpu::ColorWrites::COLOR,
+                    module,
+                    ..desc(
+                        "subpixel_sprites",
+                        "vs_subpixel_sprite",
+                        "fs_subpixel_sprite",
+                    )
+                })
+            });
+            let poly_sprites = spawn(PipelineDesc {
+                texture_layout: Some(&layouts.texture),
+                ..desc("poly_sprites", "vs_poly_sprite", "fs_poly_sprite")
+            });
+            let surfaces = spawn(PipelineDesc {
+                data_layout: &layouts.surfaces,
+                ..desc("surfaces", "vs_surface", "fs_surface")
+            });
+            debug_assert!(entries.borrow().iter().all_unique());
 
-        let surfaces = create_pipeline(
-            "surfaces",
-            "vs_surface",
-            "fs_surface",
-            &layouts.globals,
-            &layouts.surfaces,
-            None,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target)],
-            false,
-            &shader_module,
-        );
-
-        WgpuPipelines {
-            quads,
-            opaque_quads,
-            shadows,
-            path_tiles,
-            underlines,
-            mono_sprites,
-            subpixel_sprites,
-            poly_sprites,
-            surfaces,
-            premultiplied_alpha,
-        }
+            WgpuPipelines {
+                quads: join(quads),
+                opaque_quads: join(opaque_quads),
+                shadows: join(shadows),
+                path_tiles: join(path_tiles),
+                underlines: join(underlines),
+                mono_sprites: join(mono_sprites),
+                subpixel_sprites: subpixel_sprites.map(join),
+                poly_sprites: join(poly_sprites),
+                surfaces: join(surfaces),
+                premultiplied_alpha,
+            }
+        })
     }
 }
 
