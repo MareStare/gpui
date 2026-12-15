@@ -12,12 +12,7 @@ pub(crate) fn wgpu_reader(
     device: &Arc<wgpu::Device>,
 ) -> Option<GpuMemoryReader> {
     let info = adapter.get_info();
-    // An integrated GPU has no memory of its own: the memory of the system is
-    // its memory.
-    let unified = matches!(
-        info.device_type,
-        wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
-    );
+    let unified = crate::gpu_specs::unified_memory(info.device_type);
     match info.backend {
         #[cfg(windows)]
         wgpu::Backend::Dx12 => {

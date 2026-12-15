@@ -9,9 +9,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, DevicePixels, GpuSpecs, GraphicsApi, MonochromeSprite, PaintSurface,
+    PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
+    Quad, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 use windows::Win32::Graphics::Direct3D11::{
@@ -33,7 +34,8 @@ use windows::{
                 D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
                 D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
-                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID,
+                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO,
+                D3D11_FEATURE_D3D11_OPTIONS2, D3D11_FEATURE_DATA_D3D11_OPTIONS2, D3D11_FILL_SOLID,
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
                 D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
                 D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
@@ -936,11 +938,25 @@ impl D3D11Renderer {
             .context("Failed to get gpu driver info")
             .log_err()
             .unwrap_or("Unknown Driver".to_string());
+        let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+        // SAFETY: the out pointer and its size fit the feature.
+        let unified_memory = unsafe {
+            devices.device.CheckFeatureSupport(
+                D3D11_FEATURE_D3D11_OPTIONS2,
+                (&raw mut options).cast(),
+                size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS2>() as u32,
+            )
+        }
+        .context("Checking the memory architecture of the GPU")
+        .log_err()
+        .is_some_and(|()| options.UnifiedMemoryArchitecture.as_bool());
         Ok(GpuSpecs {
             is_software_emulated,
             device_name,
             driver_name,
             driver_info: driver_version,
+            api: Some(GraphicsApi::Direct3D11),
+            unified_memory,
         })
     }
 

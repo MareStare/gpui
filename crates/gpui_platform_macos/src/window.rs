@@ -2472,7 +2472,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
-        None
+        self.0.lock().renderer.gpu_specs()
     }
 
     fn debug_state(&self) -> serde_json::Value {

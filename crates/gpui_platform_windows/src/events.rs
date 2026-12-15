@@ -353,11 +353,7 @@ impl WindowsWindowInner {
         self.unregister();
         self.set_pointer_lock(None);
         // The surface of the wgpu renderer must go before the window.
-        if let gpui_renderer_wgpu::WindowRenderer::Wgpu { renderer, .. } =
-            &mut *self.state.renderer.borrow_mut()
-        {
-            renderer.renderer_mut().destroy();
-        }
+        self.state.renderer.borrow_mut().destroy();
         let callback = { self.state.callbacks.close.take() };
         // Re-enable parent window if this was a modal dialog
         if let Some(parent_hwnd) = self.parent_hwnd {
@@ -1395,7 +1391,7 @@ impl WindowsWindowInner {
         let graphics = unsafe { &*graphics };
         // The wgpu renderer has its own device and recovers it when it draws.
         if let Some(renderer) = self.state.renderer.borrow_mut().native_mut()
-            && let Err(err) = graphics.recover_renderer(&mut renderer.0)
+            && let Err(err) = graphics.recover_renderer(&mut renderer.renderer)
         {
             panic!("Device lost: {err}");
         }
@@ -1447,7 +1443,7 @@ impl WindowsWindowInner {
             // Re-enable drawing after a device loss recovery. The forced render
             // will rebuild the scene with fresh atlas textures.
             if let Some(renderer) = self.state.renderer.borrow_mut().native_mut() {
-                renderer.0.mark_drawable();
+                renderer.renderer.mark_drawable();
             }
         }
         let (signal_at, signal_source) = self.state.frame_signal.take().map_or(

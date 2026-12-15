@@ -343,12 +343,54 @@ where
 pub struct GpuSpecs {
     /// Whether the GPU is really a fake (like `llvmpipe`) running on the CPU.
     pub is_software_emulated: bool,
+
     /// The name of the device, as reported by Vulkan.
     pub device_name: String,
+
     /// The name of the driver, as reported by Vulkan.
     pub driver_name: String,
+
     /// Further information about the driver, as reported by Vulkan.
     pub driver_info: String,
+
+    /// The graphics API that the renderer draws with. `None` for a renderer
+    /// that draws nothing, as in tests.
+    pub api: Option<GraphicsApi>,
+
+    /// Whether the GPU keeps its resources in the memory of the system, as an
+    /// integrated GPU and a GPU on the CPU do.
+    pub unified_memory: bool,
+}
+
+/// A graphics API that a renderer draws with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GraphicsApi {
+    /// Vulkan.
+    Vulkan,
+    /// Metal.
+    Metal,
+    /// Direct3D 12.
+    Direct3D12,
+    /// Direct3D 11.
+    Direct3D11,
+    /// OpenGL or OpenGL ES.
+    OpenGl,
+    /// WebGPU of a browser.
+    WebGpu,
+}
+
+impl GraphicsApi {
+    /// The name that people know the API by, such as `Direct3D 12`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Vulkan => "Vulkan",
+            Self::Metal => "Metal",
+            Self::Direct3D12 => "Direct3D 12",
+            Self::Direct3D11 => "Direct3D 11",
+            Self::OpenGl => "OpenGL",
+            Self::WebGpu => "WebGPU",
+        }
+    }
 }
 
 /// The memory that the process uses on the GPU of a renderer.

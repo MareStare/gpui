@@ -4,11 +4,12 @@
 
 use std::{num::NonZeroIsize, sync::Arc};
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use gpui::{
     DevicePixels, GpuMemoryReader, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance,
 };
 use gpui_renderer_wgpu::{NativeRenderer, TextContrast, WgpuWindowRenderer, WindowRenderer};
+use gpui_util::ResultExt as _;
 use raw_window_handle as rwh;
 
 use crate::{
@@ -20,7 +21,22 @@ use crate::{
 pub(crate) type Renderer = WindowRenderer<Direct3D11>;
 
 /// The Direct3D 11 renderer of a window.
-pub(crate) struct Direct3D11(pub(crate) GraphicsRenderer);
+pub(crate) struct Direct3D11 {
+    pub(crate) renderer: GraphicsRenderer,
+
+    /// Whether the window shows what is behind it.
+    transparent: bool,
+}
+
+impl Direct3D11 {
+    fn background_appearance(&self) -> WindowBackgroundAppearance {
+        if self.transparent {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
+        }
+    }
+}
 
 impl NativeRenderer for Direct3D11 {
     const NAME: &'static str = "dx11";
@@ -29,15 +45,37 @@ impl NativeRenderer for Direct3D11 {
     type WgpuTarget = ();
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        self.0.sprite_atlas()
+        self.renderer.sprite_atlas()
+    }
+
+    fn draw(&mut self, scene: &Scene) {
+        let background_appearance = self.background_appearance();
+        self.renderer.draw(scene, background_appearance).log_err();
+    }
+
+    fn render_to_pending_image(&mut self, scene: &Scene) -> Result<gpui::PendingImage> {
+        let background_appearance = self.background_appearance();
+        self.renderer
+            .render_to_image(scene, background_appearance)
+            .map(gpui::PendingImage::ready)
     }
 
     fn resize(&mut self, size: Size<DevicePixels>) {
-        self.0.resize(size);
+        self.renderer.resize(size);
+    }
+
+    fn update_transparency(&mut self, transparent: bool) {
+        self.transparent = transparent;
     }
 
     fn gpu_memory_reader(&self) -> Option<GpuMemoryReader> {
-        self.0.dxgi_adapter().map(gpui_renderer_wgpu::dxgi_reader)
+        self.renderer
+            .dxgi_adapter()
+            .map(gpui_renderer_wgpu::dxgi_reader)
+    }
+
+    fn gpu_specs(&self) -> Option<GpuSpecs> {
+        self.renderer.gpu_specs().log_err()
     }
 }
 
@@ -52,7 +90,11 @@ pub(crate) fn new_renderer(
             let font_params = system_font_rendering_params();
             #[cfg(feature = "d3d11")]
             let font_params = font_params.into();
-            graphics.create_renderer(hwnd, font_params).map(Direct3D11)
+            let renderer = graphics.create_renderer(hwnd, font_params)?;
+            Ok(Direct3D11 {
+                renderer,
+                transparent: false,
+            })
         },
     )
 }
@@ -70,61 +112,6 @@ fn new_wgpu(hwnd: HWND, size: Size<DevicePixels>) -> Result<WgpuWindowRenderer> 
     });
     renderer.set_subpixel_layout(font_info.is_bgr);
     Ok(window)
-}
-
-/// The operations of a window renderer that only Windows has.
-pub(crate) trait WindowRendererExt {
-    fn draw(
-        &mut self,
-        scene: &Scene,
-        background_appearance: WindowBackgroundAppearance,
-    ) -> Result<()>;
-    fn render_to_pending_image(
-        &mut self,
-        scene: &Scene,
-        background_appearance: WindowBackgroundAppearance,
-    ) -> Result<gpui::PendingImage>;
-    fn gpu_specs(&self) -> Result<GpuSpecs>;
-}
-
-impl WindowRendererExt for Renderer {
-    fn draw(
-        &mut self,
-        scene: &Scene,
-        background_appearance: WindowBackgroundAppearance,
-    ) -> Result<()> {
-        match self {
-            Self::Wgpu { renderer, .. } => {
-                renderer.draw(scene);
-                Ok(())
-            }
-            Self::Native(renderer) => renderer.0.draw(scene, background_appearance),
-        }
-    }
-
-    fn render_to_pending_image(
-        &mut self,
-        scene: &Scene,
-        background_appearance: WindowBackgroundAppearance,
-    ) -> Result<gpui::PendingImage> {
-        match self {
-            Self::Wgpu { renderer, .. } => renderer.render_to_pending_image(scene),
-            Self::Native(renderer) => renderer
-                .0
-                .render_to_image(scene, background_appearance)
-                .map(gpui::PendingImage::ready),
-        }
-    }
-
-    fn gpu_specs(&self) -> Result<GpuSpecs> {
-        match self {
-            Self::Wgpu { renderer, .. } => renderer
-                .renderer()
-                .gpu_specs()
-                .context("GPU resources released"),
-            Self::Native(renderer) => renderer.0.gpu_specs(),
-        }
-    }
 }
 
 /// The window handle that the wgpu surface keeps.

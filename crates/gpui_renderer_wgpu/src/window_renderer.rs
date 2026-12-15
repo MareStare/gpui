@@ -8,7 +8,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use gpui::{DevicePixels, GpuFailure, GpuMemoryReader, PlatformAtlas, Scene, Size};
+use gpui::{DevicePixels, GpuFailure, GpuMemoryReader, GpuSpecs, PlatformAtlas, Scene, Size};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::renderer_choice::wgpu_requested;
@@ -26,16 +26,23 @@ pub trait NativeRenderer {
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
 
+    fn draw(&mut self, scene: &Scene);
+
+    /// Submits a render of the scene to an image of the size of the window.
+    fn render_to_pending_image(&mut self, scene: &Scene) -> Result<gpui::PendingImage>;
+
     /// Resizes the drawable of the window.
     fn resize(&mut self, size: Size<DevicePixels>);
 
-    /// Sets whether the window shows what is behind it. The default does nothing, for a
-    /// renderer that takes the background at each frame.
-    fn update_transparency(&mut self, _transparent: bool) {}
+    /// Sets whether the window shows what is behind it.
+    fn update_transparency(&mut self, transparent: bool);
 
     /// Reads the memory of the process on the GPU of the renderer. `None` when the
     /// renderer cannot tell it.
     fn gpu_memory_reader(&self) -> Option<GpuMemoryReader>;
+
+    /// The GPU of the renderer. `None` when the renderer cannot tell it.
+    fn gpu_specs(&self) -> Option<GpuSpecs>;
 }
 
 /// The renderer of a window: wgpu, or the native renderer of the platform.
@@ -108,10 +115,44 @@ impl<N: NativeRenderer> WindowRenderer<N> {
         }
     }
 
+    /// The GPU of the renderer. `None` once the wgpu renderer released its GPU
+    /// resources.
+    pub fn gpu_specs(&self) -> Option<GpuSpecs> {
+        match self {
+            Self::Wgpu { renderer, .. } => renderer.renderer().gpu_specs(),
+            Self::Native(renderer) => renderer.gpu_specs(),
+        }
+    }
+
     pub fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         match self {
             Self::Wgpu { renderer, .. } => renderer.renderer().sprite_atlas().clone(),
             Self::Native(renderer) => renderer.sprite_atlas(),
+        }
+    }
+
+    /// Draws the scene. The wgpu renderer recovers from a lost device here: see
+    /// `take_force_render`.
+    pub fn draw(&mut self, scene: &Scene) {
+        match self {
+            Self::Wgpu { renderer, .. } => renderer.draw(scene),
+            Self::Native(renderer) => renderer.draw(scene),
+        }
+    }
+
+    /// Submits a render of the scene to an image of the size of the window.
+    pub fn render_to_pending_image(&mut self, scene: &Scene) -> Result<gpui::PendingImage> {
+        match self {
+            Self::Wgpu { renderer, .. } => renderer.render_to_pending_image(scene),
+            Self::Native(renderer) => renderer.render_to_pending_image(scene),
+        }
+    }
+
+    /// Releases the GPU resources of the wgpu renderer before the window goes. A native
+    /// renderer releases its resources when it drops.
+    pub fn destroy(&mut self) {
+        if let Self::Wgpu { renderer, .. } = self {
+            renderer.renderer_mut().destroy();
         }
     }
 

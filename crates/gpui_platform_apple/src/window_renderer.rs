@@ -5,7 +5,7 @@
 use std::{ffi::c_void, ptr::NonNull, sync::Arc};
 
 use anyhow::Result;
-use gpui::{DevicePixels, GpuMemoryReader, PlatformAtlas, Scene, Size};
+use gpui::{DevicePixels, GpuMemoryReader, GpuSpecs, GraphicsApi, PlatformAtlas, Scene, Size};
 use gpui_renderer_wgpu::{NativeRenderer, TextContrast, WgpuWindowRenderer, WindowRenderer, wgpu};
 use objc2::rc::Retained;
 use objc2_quartz_core::CAMetalLayer;
@@ -24,6 +24,14 @@ impl NativeRenderer for MetalRenderer {
         MetalRenderer::sprite_atlas(self).clone()
     }
 
+    fn draw(&mut self, scene: &Scene) {
+        MetalRenderer::draw(self, scene);
+    }
+
+    fn render_to_pending_image(&mut self, scene: &Scene) -> Result<gpui::PendingImage> {
+        MetalRenderer::render_to_pending_image(self, scene)
+    }
+
     fn resize(&mut self, size: Size<DevicePixels>) {
         self.update_drawable_size(size);
     }
@@ -34,6 +42,19 @@ impl NativeRenderer for MetalRenderer {
 
     fn gpu_memory_reader(&self) -> Option<GpuMemoryReader> {
         Some(gpui_renderer_wgpu::metal_reader(self.device()))
+    }
+
+    fn gpu_specs(&self) -> Option<GpuSpecs> {
+        use objc2_metal::MTLDevice as _;
+        let device = self.device();
+        Some(GpuSpecs {
+            is_software_emulated: false,
+            device_name: device.name().to_string(),
+            driver_name: String::new(),
+            driver_info: String::new(),
+            api: Some(GraphicsApi::Metal),
+            unified_memory: device.hasUnifiedMemory(),
+        })
     }
 }
 
@@ -88,9 +109,6 @@ pub trait WindowRendererExt {
     fn layer_ptr(&self) -> *mut CAMetalLayer;
     fn presents_with_transaction(&self) -> bool;
     fn set_presents_with_transaction(&mut self, presents_with_transaction: bool);
-    fn destroy(&mut self);
-    fn draw(&mut self, scene: &Scene);
-    fn render_to_pending_image(&mut self, scene: &Scene) -> Result<gpui::PendingImage>;
 }
 
 impl WindowRendererExt for Renderer {
@@ -125,27 +143,6 @@ impl WindowRendererExt for Renderer {
             Self::Native(renderer) => {
                 renderer.set_presents_with_transaction(presents_with_transaction)
             }
-        }
-    }
-
-    fn destroy(&mut self) {
-        match self {
-            Self::Wgpu { renderer, .. } => renderer.renderer_mut().destroy(),
-            Self::Native(renderer) => renderer.destroy(),
-        }
-    }
-
-    fn draw(&mut self, scene: &Scene) {
-        match self {
-            Self::Wgpu { renderer, .. } => renderer.draw(scene),
-            Self::Native(renderer) => renderer.draw(scene),
-        }
-    }
-
-    fn render_to_pending_image(&mut self, scene: &Scene) -> Result<gpui::PendingImage> {
-        match self {
-            Self::Wgpu { renderer, .. } => renderer.render_to_pending_image(scene),
-            Self::Native(renderer) => renderer.render_to_pending_image(scene),
         }
     }
 }

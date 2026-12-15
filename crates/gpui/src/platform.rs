@@ -1672,6 +1672,11 @@ pub trait PlatformHeadlessRenderer {
         None
     }
 
+    /// The GPU of the renderer. `None` when the renderer cannot tell it.
+    fn gpu_specs(&self) -> Option<GpuSpecs> {
+        None
+    }
+
     /// Render a scene to an offscreen target without reading the result back.
     ///
     /// This is the headless analogue of presenting a frame: it performs the

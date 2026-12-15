@@ -1107,18 +1107,14 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state
-            .renderer
-            .borrow_mut()
-            .draw(scene, self.state.background_appearance.get())
-            .log_err();
+        self.state.renderer.borrow_mut().draw(scene);
     }
 
     fn render_to_pending_image(&self, scene: &Scene) -> anyhow::Result<gpui::PendingImage> {
         self.state
             .renderer
             .borrow_mut()
-            .render_to_pending_image(scene, self.state.background_appearance.get())
+            .render_to_pending_image(scene)
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -1130,7 +1126,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        self.state.renderer.borrow().gpu_specs().log_err()
+        self.state.renderer.borrow().gpu_specs()
     }
 
     fn gpu_failure(&self) -> Option<GpuFailure> {
@@ -1808,13 +1804,14 @@ fn is_cloaked(hwnd: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::ClickState;
+    use super::{ClickState, window_from_hwnd};
     use crate::test_window;
     use gpui::{DevicePixels, MouseButton, WindowParams, point};
     use std::time::Duration;
 
     /// The test thread ends after the window closed. The thread locals of wgpu can drop
-    /// before the GPU context then, and a drop of the context after them aborts.
+    /// before the GPU context then, and a drop of the context after them aborts. The
+    /// renderer releases its surface before the system destroys the window.
     #[test]
     fn a_thread_ends_after_it_closed_a_wgpu_window() {
         let params = WindowParams {
@@ -1827,7 +1824,13 @@ mod tests {
             window.draws_custom_surfaces(),
             "the window does not use the wgpu renderer"
         );
+        let inner = window_from_hwnd(window.get_raw_handle()).unwrap();
+        assert!(inner.state.renderer.borrow().gpu_specs().is_some());
         test_window::close(window);
+        assert!(
+            inner.state.renderer.borrow().gpu_specs().is_none(),
+            "the renderer keeps its surface after the window is gone"
+        );
     }
 
     #[test]
