@@ -1,12 +1,12 @@
 #[cfg(not(target_family = "wasm"))]
-use crate::adapter_policy::{AdapterPolicy, adapter_policy};
+use crate::adapter_choice::{AdapterChoice, AdapterKind, listed_before};
+#[cfg(not(target_family = "wasm"))]
+use crate::backend_groups::BackendGroup;
 #[cfg(not(target_family = "wasm"))]
 use crate::{WgpuRenderer, WgpuSurfaceConfig};
-#[cfg(not(target_family = "wasm"))]
-use anyhow::Context as _;
-#[cfg(not(target_family = "wasm"))]
-use gpui_util::ResultExt;
 use parking_lot::Mutex;
+#[cfg(not(target_family = "wasm"))]
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use wgpu::TextureFormat;
@@ -157,23 +157,16 @@ impl WgpuContext {
         surface: &wgpu::Surface<'_>,
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
-        reject_software: bool,
+        kind: AdapterKind,
+        listed: &mut HashSet<wgpu::AdapterInfo>,
     ) -> Result<Self, ContextError> {
-        let device_id_filter = Self::device_id_filter();
-        let adapter_name = Self::adapter_name_filter();
+        let choice = AdapterChoice::of_window(compositor_gpu);
 
         // Select an adapter by actually testing surface configuration with the real device.
         // This is the only reliable way to determine compatibility on hybrid GPU systems.
-        let (adapter, device, queue, dual_source_blending, color_texture_format) =
-            gpui::block_on(Self::select_adapter_and_device(
-                &instance,
-                adapter_name.as_deref(),
-                device_id_filter,
-                surface,
-                config,
-                compositor_gpu.as_ref(),
-                reject_software,
-            ))?;
+        let (adapter, device, queue, dual_source_blending, color_texture_format) = gpui::block_on(
+            Self::select_adapter_and_device(&instance, surface, config, &choice, kind, listed),
+        )?;
 
         Ok(Self::from_native_adapter_and_device(
             instance,
@@ -217,8 +210,11 @@ impl WgpuContext {
     #[cfg(any(test, headless_renderer))]
     pub(crate) fn headless_instance() -> wgpu::Instance {
         static INSTANCE: std::sync::LazyLock<wgpu::Instance> = std::sync::LazyLock::new(|| {
-            let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all());
-            WgpuContext::instance(None, backends)
+            let group = BackendGroup {
+                backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all()),
+                options: crate::adapter_policy::adapter_policy().backend_options(),
+            };
+            WgpuContext::instance(None, &group)
         });
         INSTANCE.clone()
     }
@@ -226,8 +222,6 @@ impl WgpuContext {
     #[cfg(any(test, headless_renderer))]
     pub(crate) fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         let instance = Self::headless_instance();
-        let device_id_filter = Self::device_id_filter();
-        let adapter_name = Self::adapter_name_filter();
         // The GL adapters of one instance share one EGL context. wgpu makes that context
         // current when it drops an adapter, without the lock of the context. So two threads
         // that drop the adapters they did not pick fail with `EGL_BAD_ACCESS`. No wgpu issue
@@ -237,13 +231,8 @@ impl WgpuContext {
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
             gpui::block_on(async {
                 let mut adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
-                Self::sort_adapters(
-                    &mut adapters,
-                    adapter_name.as_deref(),
-                    device_id_filter,
-                    None,
-                    None,
-                )?;
+                AdapterChoice::new(None, &crate::adapter_policy::DefaultPolicy)
+                    .order(&mut adapters)?;
 
                 for adapter in adapters {
                     let adapter_info = adapter.get_info();
@@ -351,22 +340,6 @@ impl WgpuContext {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    fn device_id_filter() -> Option<u32> {
-        match std::env::var("GPUI_DEVICE_ID") {
-            Ok(value) => parse_pci_id(&value)
-                .context("Failed to parse device ID from `GPUI_DEVICE_ID` environment variable")
-                .log_err(),
-            Err(std::env::VarError::NotPresent) => None,
-            error => {
-                error
-                    .context("Failed to read value of `GPUI_DEVICE_ID` environment variable")
-                    .log_err();
-                None
-            }
-        }
-    }
-
     pub fn supports_transient_attachments(&self) -> bool {
         #[cfg(target_family = "wasm")]
         if self.backend == WgpuBackend::BrowserWebGpu {
@@ -377,11 +350,6 @@ impl WgpuContext {
                 .unwrap_or(false);
         }
         true
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn adapter_name_filter() -> Option<String> {
-        std::env::var("WGPU_ADAPTER_NAME").ok()
     }
 
     #[cfg(target_family = "wasm")]
@@ -527,32 +495,10 @@ impl WgpuContext {
         ))
     }
 
-    /// The groups of backends to try in turn. `WGPU_BACKEND` overrides the backends, e.g.
-    /// `dx12` or `vulkan`. Apple platforms have Metal only.
-    ///
-    /// On Windows, each backend gets an instance of its own, also the backends of
-    /// `WGPU_BACKEND`. The NVIDIA driver can crash the process when an instance with the
-    /// Vulkan and DX12 backends drops after it made a device: a driver thread that starts
-    /// late jumps through freed state. DX12 comes before Vulkan. The window manager of
-    /// Windows composes DXGI swapchains, and Vulkan drivers present to a window on their
-    /// own path. On a display of an NVIDIA GPU, that path shows black frames while the
-    /// window moves. A DX12 start costs 200 to 400 ms more on an integrated GPU.
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn backend_groups() -> Vec<wgpu::Backends> {
-        let from_env = wgpu::Backends::from_env();
-        if cfg!(windows) {
-            one_backend_each(from_env.unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN))
-        } else if cfg!(target_vendor = "apple") {
-            vec![from_env.unwrap_or(wgpu::Backends::METAL)]
-        } else {
-            vec![from_env.unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::GL)]
-        }
-    }
-
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(
         display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
-        backends: wgpu::Backends,
+        group: &BackendGroup,
     ) -> wgpu::Instance {
         // The renderer makes no indirect draws. Indirect call validation costs a compute
         // pipeline at device creation and, on DX12, three command signatures for each
@@ -563,9 +509,9 @@ impl WgpuContext {
             .difference(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL)
             .with_env();
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends,
+            backends: group.backends,
             flags,
-            backend_options: wgpu::BackendOptions::from_env_or_default(),
+            backend_options: group.options.clone(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display,
         })
@@ -587,6 +533,8 @@ impl WgpuContext {
     }
 
     /// Select an adapter and create a device, testing that the surface can actually be configured.
+    /// It skips the adapters in `listed`, which an earlier group of the pass tried, and adds
+    /// the adapters of `instance` to it.
     /// This is the only reliable way to determine compatibility on hybrid GPU systems, where
     /// adapters may report surface compatibility via get_capabilities() but fail when actually
     /// configuring (e.g., NVIDIA reporting Vulkan Wayland support but failing because the
@@ -594,12 +542,11 @@ impl WgpuContext {
     #[cfg(not(target_family = "wasm"))]
     async fn select_adapter_and_device(
         instance: &wgpu::Instance,
-        adapter_name: Option<&str>,
-        device_id_filter: Option<u32>,
         surface: &wgpu::Surface<'_>,
         config: &WgpuSurfaceConfig,
-        compositor_gpu: Option<&CompositorGpuHint>,
-        reject_software: bool,
+        choice: &AdapterChoice<'_>,
+        kind: AdapterKind,
+        listed: &mut HashSet<wgpu::AdapterInfo>,
     ) -> Result<
         (
             wgpu::Adapter,
@@ -613,25 +560,13 @@ impl WgpuContext {
         let mut adapters: Vec<_> = instance.enumerate_adapters(wgpu::Backends::all()).await;
 
         if adapters.is_empty() {
-            return Err(anyhow::anyhow!("No GPU adapters found").into());
+            return Err(choice.no_adapter_error(anyhow::anyhow!("No GPU adapters found")));
         }
 
-        if let Some(device_id) = device_id_filter {
-            log::info!("GPUI_DEVICE_ID filter: {:#06x}", device_id);
-        }
-
-        let policy = adapter_policy();
-        Self::sort_adapters(
-            &mut adapters,
-            adapter_name,
-            device_id_filter,
-            compositor_gpu,
-            policy,
-        )?;
-        if let Some(policy) = policy {
-            let infos: Vec<_> = adapters.iter().map(wgpu::Adapter::get_info).collect();
-            policy.listed(&infos);
-        }
+        choice.order(&mut adapters)?;
+        let infos: Vec<_> = adapters.iter().map(wgpu::Adapter::get_info).collect();
+        choice.policy().listed(&infos);
+        let listed_before = listed_before(&infos, listed);
 
         // Log all available adapters (in sorted order)
         log::info!("Found {} GPU adapter(s):", adapters.len());
@@ -648,11 +583,18 @@ impl WgpuContext {
         }
 
         // Test each adapter by creating a device and configuring the surface
-        for adapter in adapters {
+        for (adapter, listed_before) in adapters.into_iter().zip(listed_before) {
             let info = adapter.get_info();
+            if listed_before {
+                log::info!(
+                    "Skipping adapter that an earlier group lists: {} ({:?})",
+                    info.name,
+                    info.backend
+                );
+                continue;
+            }
 
-            let named = adapter_name.is_some_and(|name| adapter_name_matches(&info.name, name));
-            if !admitted(&info, named, reject_software, policy) {
+            if !choice.admits(&info, kind) {
                 continue;
             }
 
@@ -680,54 +622,12 @@ impl WgpuContext {
                         info.backend,
                         e
                     );
-                    if let Some(policy) = policy {
-                        policy.failed(&info);
-                    }
+                    choice.policy().failed(&info);
                 }
             }
         }
 
         Err(anyhow::anyhow!("No GPU adapter found that can configure the display surface").into())
-    }
-
-    /// Sort adapters into a single priority order. Tiers (from highest to lowest):
-    ///
-    /// 1. WGPU_ADAPTER_NAME match: the name contains the value, case-insensitive
-    /// 2. GPUI_DEVICE_ID match — explicit user override
-    /// 3. The adapter that the app policy prefers
-    /// 4. Compositor GPU match — the GPU the display server is rendering on
-    /// 5. Device type: see `device_type_priority`.
-    /// 6. Backend — prefer Vulkan/Metal/Dx12 over GL/etc.
-    ///
-    /// Fails when `adapter_name` matches no adapter.
-    #[cfg(not(target_family = "wasm"))]
-    fn sort_adapters(
-        adapters: &mut [wgpu::Adapter],
-        adapter_name: Option<&str>,
-        device_id_filter: Option<u32>,
-        compositor_gpu: Option<&CompositorGpuHint>,
-        policy: Option<&dyn AdapterPolicy>,
-    ) -> Result<(), ContextError> {
-        if let Some(name) = adapter_name {
-            log::info!("WGPU_ADAPTER_NAME filter: {name:?}");
-            if !adapters
-                .iter()
-                .any(|adapter| adapter_name_matches(&adapter.get_info().name, name))
-            {
-                return Err(ContextError::NoAdapterNamed(name.to_owned()));
-            }
-        }
-        adapters.sort_by_key(|adapter| {
-            adapter_rank(
-                &adapter.get_info(),
-                adapter_name,
-                device_id_filter,
-                compositor_gpu,
-                policy,
-                cfg!(target_vendor = "apple"),
-            )
-        });
-        Ok(())
     }
 
     /// Try to use an adapter with a surface by creating a device and testing configuration.
@@ -858,79 +758,6 @@ impl WgpuContext {
     }
 }
 
-/// Tells whether a window tries the adapter. A software adapter passes only when
-/// `WGPU_ADAPTER_NAME` names it or software is allowed. The policy sees only the
-/// adapters that pass that rule.
-#[cfg(not(target_family = "wasm"))]
-fn admitted(
-    info: &wgpu::AdapterInfo,
-    named: bool,
-    reject_software: bool,
-    policy: Option<&dyn AdapterPolicy>,
-) -> bool {
-    if reject_software && info.device_type == wgpu::DeviceType::Cpu && !named {
-        log::info!(
-            "Skipping software renderer: {} ({:?})",
-            info.name,
-            info.backend
-        );
-        return false;
-    }
-    if policy.is_some_and(|policy| !policy.admit(info, named)) {
-        log::info!(
-            "Skipping adapter that the app refused: {} ({:?})",
-            info.name,
-            info.backend
-        );
-        return false;
-    }
-    true
-}
-
-/// The sort key of an adapter: a lower key goes first.
-#[cfg(not(target_family = "wasm"))]
-fn adapter_rank(
-    info: &wgpu::AdapterInfo,
-    adapter_name: Option<&str>,
-    device_id_filter: Option<u32>,
-    compositor_gpu: Option<&CompositorGpuHint>,
-    policy: Option<&dyn AdapterPolicy>,
-    prefer_integrated: bool,
-) -> (u8, u8, u8, u8, u8, u8) {
-    let name_match =
-        u8::from(!adapter_name.is_some_and(|name| adapter_name_matches(&info.name, name)));
-    // Backends like OpenGL report device=0 for all adapters, so
-    // device-based matching is only meaningful when non-zero.
-    let device_known = info.device != 0;
-    let user_override: u8 = match device_id_filter {
-        Some(id) if device_known && info.device == id => 0,
-        _ => 1,
-    };
-    let preferred = u8::from(!policy.is_some_and(|policy| policy.prefers(info)));
-    let compositor_match: u8 = match compositor_gpu {
-        Some(hint)
-            if device_known && info.vendor == hint.vendor_id && info.device == hint.device_id =>
-        {
-            0
-        }
-        _ => 1,
-    };
-    let type_priority = device_type_priority(info.device_type, prefer_integrated);
-    let backend_priority: u8 = match info.backend {
-        wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
-        _ => 1,
-    };
-
-    (
-        name_match,
-        user_override,
-        preferred,
-        compositor_match,
-        type_priority,
-        backend_priority,
-    )
-}
-
 /// The error of a context that did not start.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
@@ -963,242 +790,9 @@ impl std::fmt::Display for ContextError {
 #[cfg(not(target_family = "wasm"))]
 impl std::error::Error for ContextError {}
 
-/// Tells whether `adapter` contains `name`, case-insensitive.
-#[cfg(not(target_family = "wasm"))]
-fn adapter_name_matches(adapter: &str, name: &str) -> bool {
-    adapter.to_lowercase().contains(&name.to_lowercase())
-}
-
-/// The rank of an adapter of the given type. A lower rank is tried first.
-///
-/// With `prefer_integrated`, the integrated GPU comes first. The Metal backend
-/// reports a GPU with unified memory as integrated, and the other GPUs, e.g. the
-/// discrete GPU of an Intel Mac or an eGPU, as discrete. The integrated GPU uses
-/// less power, and it cannot be unplugged. Elsewhere the discrete GPU comes
-/// first. "Other" ranks above "Virtual" because OpenGL seems to count as "Other".
-#[cfg(not(target_family = "wasm"))]
-fn device_type_priority(device_type: wgpu::DeviceType, prefer_integrated: bool) -> u8 {
-    match device_type {
-        wgpu::DeviceType::DiscreteGpu => u8::from(prefer_integrated),
-        wgpu::DeviceType::IntegratedGpu => u8::from(!prefer_integrated),
-        wgpu::DeviceType::Other => 2,
-        wgpu::DeviceType::VirtualGpu => 3,
-        wgpu::DeviceType::Cpu => 4,
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
-    let mut id = id.trim();
-
-    if id.starts_with("0x") || id.starts_with("0X") {
-        id = &id[2..];
-    }
-    let is_hex_string = id.chars().all(|c| c.is_ascii_hexdigit());
-    let is_4_chars = id.len() == 4;
-    anyhow::ensure!(
-        is_4_chars && is_hex_string,
-        "Expected a 4 digit PCI ID in hexadecimal format"
-    );
-
-    u32::from_str_radix(id, 16).context("parsing PCI ID as hex")
-}
-
-/// Each backend of `backends` as a group of its own: DX12, Vulkan and GL first, then the
-/// others.
-#[cfg(not(target_family = "wasm"))]
-fn one_backend_each(backends: wgpu::Backends) -> Vec<wgpu::Backends> {
-    const PREFERRED: [wgpu::Backends; 3] = [
-        wgpu::Backends::DX12,
-        wgpu::Backends::VULKAN,
-        wgpu::Backends::GL,
-    ];
-    let mut groups: Vec<_> = backends.iter().collect();
-    groups.sort_by_key(|group| {
-        PREFERRED
-            .iter()
-            .position(|preferred| preferred == group)
-            .unwrap_or(PREFERRED.len())
-    });
-    groups
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        CompositorGpuHint, DeviceErrorState, adapter_name_matches, adapter_rank, admitted,
-        device_type_priority, one_backend_each, parse_pci_id,
-    };
-    use crate::AdapterPolicy;
-    use parking_lot::Mutex;
-
-    /// A policy that refuses the adapters with one name, prefers the adapters with
-    /// another, and keeps the names it saw.
-    struct NamePolicy {
-        refused: &'static str,
-        preferred: &'static str,
-        seen: Mutex<Vec<(String, bool)>>,
-    }
-
-    impl NamePolicy {
-        fn new(refused: &'static str, preferred: &'static str) -> Self {
-            Self {
-                refused,
-                preferred,
-                seen: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    impl AdapterPolicy for NamePolicy {
-        fn admit(&self, info: &wgpu::AdapterInfo, named: bool) -> bool {
-            self.seen.lock().push((info.name.clone(), named));
-            info.name != self.refused
-        }
-
-        fn failed(&self, _: &wgpu::AdapterInfo) {}
-
-        fn prefers(&self, info: &wgpu::AdapterInfo) -> bool {
-            info.name == self.preferred
-        }
-    }
-
-    #[test]
-    fn the_policy_sees_each_adapter_that_passes_the_software_rule() {
-        let adapter = |name: &str, device_type| wgpu::AdapterInfo {
-            name: name.to_owned(),
-            ..wgpu::AdapterInfo::new(device_type, wgpu::Backend::Vulkan)
-        };
-        let gpu = adapter("GPU", wgpu::DeviceType::DiscreteGpu);
-        let crashing = adapter("Crashing GPU", wgpu::DeviceType::IntegratedGpu);
-        let software = adapter("llvmpipe", wgpu::DeviceType::Cpu);
-        let policy = NamePolicy::new("Crashing GPU", "");
-
-        assert!(admitted(&gpu, false, true, Some(&policy)));
-        assert!(!admitted(&crashing, false, true, Some(&policy)));
-        assert!(!admitted(&software, false, true, Some(&policy)));
-        assert!(admitted(&software, true, true, Some(&policy)));
-        assert!(admitted(&crashing, false, true, None));
-        assert_eq!(
-            *policy.seen.lock(),
-            [
-                ("GPU".to_owned(), false),
-                ("Crashing GPU".to_owned(), false),
-                ("llvmpipe".to_owned(), true),
-            ]
-        );
-    }
-
-    /// A hybrid laptop: the integrated GPU drives the display, the discrete GPU
-    /// is idle.
-    #[test]
-    fn a_hybrid_laptop_ranks_its_gpus() {
-        let adapter = |name: &str, vendor, device, device_type| wgpu::AdapterInfo {
-            name: name.to_owned(),
-            vendor,
-            device,
-            ..wgpu::AdapterInfo::new(device_type, wgpu::Backend::Vulkan)
-        };
-        let intel = adapter(
-            "Intel(R) UHD Graphics",
-            0x8086,
-            0xa7a0,
-            wgpu::DeviceType::IntegratedGpu,
-        );
-        let nvidia = adapter(
-            "NVIDIA GeForce RTX 4070 Laptop GPU",
-            0x10de,
-            0x28e0,
-            wgpu::DeviceType::DiscreteGpu,
-        );
-        let ranked = |name, device_id_filter, hint, policy: Option<&dyn AdapterPolicy>| {
-            [&intel, &nvidia]
-                .into_iter()
-                .min_by_key(|info| adapter_rank(info, name, device_id_filter, hint, policy, false))
-                .unwrap()
-                .device
-        };
-        let first = |name, device_id_filter, hint| ranked(name, device_id_filter, hint, None);
-        let display = CompositorGpuHint {
-            vendor_id: 0x8086,
-            device_id: 0xa7a0,
-        };
-
-        assert_eq!(first(None, None, None), nvidia.device);
-        assert_eq!(first(None, None, Some(&display)), intel.device);
-        assert_eq!(first(None, Some(0x28e0), Some(&display)), nvidia.device);
-        assert_eq!(first(Some("rtx"), None, Some(&display)), nvidia.device);
-        assert_eq!(first(Some("uhd"), Some(0x28e0), None), intel.device);
-        assert_eq!(first(Some("radeon"), None, None), nvidia.device);
-        let prefers_intel = NamePolicy::new("", "Intel(R) UHD Graphics");
-        let prefers_intel = Some(&prefers_intel as &dyn AdapterPolicy);
-        assert_eq!(ranked(None, None, None, prefers_intel), intel.device);
-        let prefers_nvidia = NamePolicy::new("", "NVIDIA GeForce RTX 4070 Laptop GPU");
-        let prefers_nvidia = Some(&prefers_nvidia as &dyn AdapterPolicy);
-        assert_eq!(
-            ranked(None, None, Some(&display), prefers_nvidia),
-            nvidia.device,
-            "the preference of the app goes before the display GPU"
-        );
-        assert_eq!(
-            ranked(None, Some(0x28e0), None, prefers_intel),
-            nvidia.device,
-            "ZED_DEVICE_ID goes before the preference of the app"
-        );
-        assert!(adapter_name_matches(&intel.name, "intel(r) uhd"));
-        assert!(!adapter_name_matches(&intel.name, "radeon"));
-    }
-
-    #[test]
-    fn each_backend_gets_an_instance_of_its_own() {
-        use wgpu::Backends;
-        assert_eq!(
-            one_backend_each(Backends::DX12 | Backends::VULKAN),
-            [Backends::DX12, Backends::VULKAN]
-        );
-        assert_eq!(
-            one_backend_each(Backends::all()),
-            [
-                Backends::DX12,
-                Backends::VULKAN,
-                Backends::GL,
-                Backends::NOOP,
-                Backends::METAL,
-                Backends::BROWSER_WEBGPU,
-            ]
-        );
-        assert_eq!(one_backend_each(Backends::DX12), [Backends::DX12]);
-        assert!(one_backend_each(Backends::empty()).is_empty());
-    }
-
-    #[test]
-    fn apple_tries_the_integrated_gpu_first() {
-        let order = |prefer_integrated| {
-            let mut types = [
-                wgpu::DeviceType::Cpu,
-                wgpu::DeviceType::DiscreteGpu,
-                wgpu::DeviceType::IntegratedGpu,
-            ];
-            types.sort_by_key(|&device_type| device_type_priority(device_type, prefer_integrated));
-            types
-        };
-        assert_eq!(
-            order(true),
-            [
-                wgpu::DeviceType::IntegratedGpu,
-                wgpu::DeviceType::DiscreteGpu,
-                wgpu::DeviceType::Cpu
-            ]
-        );
-        assert_eq!(
-            order(false),
-            [
-                wgpu::DeviceType::DiscreteGpu,
-                wgpu::DeviceType::IntegratedGpu,
-                wgpu::DeviceType::Cpu
-            ]
-        );
-    }
+    use super::DeviceErrorState;
 
     #[test]
     fn device_errors_are_observed_independently() {
@@ -1239,23 +833,5 @@ mod tests {
             Some("replacement")
         );
         assert_eq!(replacement.observe_error(&mut generation), None);
-    }
-
-    #[test]
-    fn test_parse_device_id() {
-        assert!(parse_pci_id("0xABCD").is_ok());
-        assert!(parse_pci_id("ABCD").is_ok());
-        assert!(parse_pci_id("abcd").is_ok());
-        assert!(parse_pci_id("1234").is_ok());
-        assert!(parse_pci_id("123").is_err());
-        assert_eq!(
-            parse_pci_id(&format!("{:x}", 0x1234)).unwrap(),
-            parse_pci_id(&format!("{:X}", 0x1234)).unwrap(),
-        );
-
-        assert_eq!(
-            parse_pci_id(&format!("{:#x}", 0x1234)).unwrap(),
-            parse_pci_id(&format!("{:#X}", 0x1234)).unwrap(),
-        );
     }
 }
