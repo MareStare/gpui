@@ -12,12 +12,15 @@ use gpui::{DevicePixels, GpuFailure, GpuMemoryReader, GpuSpecs, PlatformAtlas, S
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::renderer_choice::wgpu_requested;
+use crate::startup_log::{StartedRenderer, time_window_renderer};
+use crate::wgpu_context::ContextError;
 use crate::wgpu_renderer::{SurfaceSource, WindowSource};
 use crate::{GpuContext, WgpuContext, WgpuRenderer, WgpuSurfaceConfig};
 
 /// The native renderer of a platform.
 pub trait NativeRenderer {
-    /// The value of `GPUI_RENDERER` that picks the renderer.
+    /// The value of `GPUI_RENDERER` that picks the renderer. The startup log names the
+    /// renderer `native:<NAME>`.
     const NAME: &'static str;
 
     /// What the wgpu renderer of the platform draws to. It lives as long as the wgpu
@@ -62,20 +65,40 @@ impl<N: NativeRenderer> WindowRenderer<N> {
         wgpu_requested(N::NAME)
     }
 
-    /// Starts the renderer of a window. It starts the wgpu renderer with `new_wgpu`,
-    /// unless `GPUI_RENDERER` picks the native renderer. It starts the native renderer
-    /// with `new_native` in that case, and when the wgpu renderer fails to start.
+    /// Starts the renderer of a window, and logs the time of the start. It starts the
+    /// wgpu renderer with `new_wgpu`, unless `GPUI_RENDERER` picks the native renderer.
+    /// It starts the native renderer with `new_native` in that case, and when the wgpu
+    /// renderer fails to start for another reason than a missing adapter of
+    /// `WGPU_ADAPTER_NAME`.
     pub fn start(
         new_wgpu: impl FnOnce() -> Result<(WgpuWindowRenderer, N::WgpuTarget)>,
         new_native: impl FnOnce() -> Result<N>,
     ) -> Result<Self> {
-        if Self::wgpu_requested() {
-            match new_wgpu() {
-                Ok((renderer, target)) => return Ok(Self::Wgpu { renderer, target }),
-                Err(error) => log::error!("Using the {} renderer: {error:#}", N::NAME),
-            }
-        }
-        new_native().map(Self::Native)
+        time_window_renderer(
+            || {
+                if Self::wgpu_requested() {
+                    match new_wgpu() {
+                        Ok((renderer, target)) => return Ok(Self::Wgpu { renderer, target }),
+                        Err(error)
+                            if matches!(
+                                error.downcast_ref(),
+                                Some(ContextError::NoAdapterNamed(_))
+                            ) =>
+                        {
+                            return Err(error);
+                        }
+                        Err(error) => log::error!("Using the {} renderer: {error:#}", N::NAME),
+                    }
+                }
+                new_native().map(Self::Native)
+            },
+            |renderer| match renderer {
+                Self::Wgpu { renderer, .. } => {
+                    StartedRenderer::Wgpu(renderer.renderer().backend_name())
+                }
+                Self::Native(_) => StartedRenderer::Native(N::NAME),
+            },
+        )
     }
 
     pub fn native_mut(&mut self) -> Option<&mut N> {
@@ -283,6 +306,52 @@ fn surface_config(size: Size<DevicePixels>, transparent: bool) -> WgpuSurfaceCon
 mod tests {
     use super::*;
     use crate::wgpu_renderer::present_mode;
+
+    /// A native renderer that no test starts.
+    struct NoNative;
+
+    impl NativeRenderer for NoNative {
+        const NAME: &'static str = "test";
+        type WgpuTarget = ();
+
+        fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+            unreachable!()
+        }
+
+        fn draw(&mut self, _: &Scene) {}
+
+        fn render_to_pending_image(&mut self, _: &Scene) -> Result<gpui::PendingImage> {
+            unreachable!()
+        }
+
+        fn resize(&mut self, _: Size<DevicePixels>) {}
+
+        fn update_transparency(&mut self, _: bool) {}
+
+        fn gpu_memory_reader(&self) -> Option<GpuMemoryReader> {
+            None
+        }
+
+        fn gpu_specs(&self) -> Option<GpuSpecs> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_missing_adapter_name_fails_the_start_with_no_native_renderer() {
+        let missing = || {
+            let error = ContextError::NoAdapterNamed("Missing GPU".to_owned());
+            Err(anyhow::Error::new(error).context("Creating wgpu renderer"))
+        };
+        let started =
+            WindowRenderer::<NoNative>::start(missing, || panic!("the native renderer started"));
+        let error = started.err().expect("the start fails");
+        assert!(format!("{error:#}").contains("Missing GPU"), "{error:#}");
+
+        let started =
+            WindowRenderer::<NoNative>::start(|| Err(anyhow::anyhow!("no GPU")), || Ok(NoNative));
+        assert!(matches!(started, Ok(WindowRenderer::Native(NoNative))));
+    }
 
     #[test]
     fn a_window_presents_with_no_wait_for_a_vertical_blank() {

@@ -5,6 +5,9 @@ use crate::backend_groups::BackendGroup;
 #[cfg(not(target_family = "wasm"))]
 use crate::device_retry::DeviceRetry;
 use crate::frame_failures::{FrameCheck, FrameFailures};
+use crate::startup_log::time_startup_stage;
+#[cfg(not(target_family = "wasm"))]
+use crate::startup_log::{StartedRenderer, time_window_renderer};
 #[cfg(not(target_family = "wasm"))]
 use crate::wgpu_context::ContextError;
 use crate::wgpu_custom_surface::as_wgpu_surface;
@@ -426,12 +429,18 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        Self::new_from_source(
-            gpu_context,
-            &WindowSource(window.clone()),
-            config,
-            wgpu::SurfaceColorSpace::Auto,
-            compositor_gpu,
+        let source = WindowSource(window.clone());
+        time_window_renderer(
+            || {
+                Self::new_from_source(
+                    gpu_context,
+                    &source,
+                    config,
+                    wgpu::SurfaceColorSpace::Auto,
+                    compositor_gpu,
+                )
+            },
+            |renderer| StartedRenderer::Wgpu(renderer.backend_name()),
         )
     }
 
@@ -523,7 +532,8 @@ impl WgpuRenderer {
         config: &WgpuSurfaceConfig,
         color_space: wgpu::SurfaceColorSpace,
     ) -> anyhow::Result<(wgpu::SurfaceConfiguration, AlphaModes)> {
-        let surface_caps = surface.get_capabilities(adapter);
+        let surface_caps =
+            time_startup_stage("wgpu-surface-caps", || surface.get_capabilities(adapter));
         let preferred_formats = [
             wgpu::TextureFormat::Bgra8Unorm,
             wgpu::TextureFormat::Rgba8Unorm,
@@ -1125,6 +1135,13 @@ impl WgpuRenderer {
     #[cfg(not(target_family = "wasm"))]
     pub fn gpu_memory_reader(&self) -> Option<gpui::GpuMemoryReader> {
         self.core()?.gpu_memory.clone()
+    }
+
+    /// The name of the wgpu backend, e.g. `vulkan`. It is `released` once its GPU resources
+    /// are released.
+    pub fn backend_name(&self) -> &'static str {
+        self.core()
+            .map_or("released", |core| core.adapter_info.backend.to_str())
     }
 
     /// The largest side of a texture that the device holds. It is `None` once GPU
@@ -2876,14 +2893,16 @@ fn create_context_and_surface(
         for group in BackendGroup::of_windows() {
             let instance = WgpuContext::instance(source.display(), &group);
             let created = match source.create_surface(&instance) {
-                Ok(surface) => WgpuContext::new(
-                    instance,
-                    &surface,
-                    config,
-                    compositor_gpu,
-                    kind,
-                    &mut listed,
-                )
+                Ok(surface) => time_startup_stage("wgpu-context", || {
+                    WgpuContext::new(
+                        instance,
+                        &surface,
+                        config,
+                        compositor_gpu,
+                        kind,
+                        &mut listed,
+                    )
+                })
                 .map(|context| (context, surface)),
                 Err(error) => Err(choice.no_adapter_error(error)),
             };

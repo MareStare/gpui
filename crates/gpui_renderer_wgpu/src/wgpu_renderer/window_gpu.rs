@@ -1,6 +1,7 @@
 //! The GPU objects of a window renderer and the configuration of its surface.
 
 use super::{WgpuRenderer, WgpuRendererCore, WgpuSurfaceConfig};
+use crate::startup_log::time_startup_stage;
 use crate::{WgpuAtlas, WgpuContext};
 use gpui::{DevicePixels, Size};
 use log::warn;
@@ -69,17 +70,21 @@ impl WindowGpu {
         )?;
         // The renderer reports the errors of the device that it sees after it starts, so
         // it starts before the surface is configured.
-        let core = WgpuRendererCore::new(
-            context,
-            Arc::clone(atlas),
-            surface_config.format,
-            surface_config.alpha_mode,
-        );
+        let core = time_startup_stage("wgpu-renderer-core", || {
+            WgpuRendererCore::new(
+                context,
+                Arc::clone(atlas),
+                surface_config.format,
+                surface_config.alpha_mode,
+            )
+        });
         // Adapter selection configures the surface with this same configuration when it
         // creates the context, except for the default color space that it always uses.
         // Configure it here in the other cases.
         if !surface_configured || color_space != wgpu::SurfaceColorSpace::Auto {
-            surface.configure(&context.device, &surface_config);
+            time_startup_stage("wgpu-configure", || {
+                surface.configure(&context.device, &surface_config);
+            });
         }
         Ok(Self {
             core,

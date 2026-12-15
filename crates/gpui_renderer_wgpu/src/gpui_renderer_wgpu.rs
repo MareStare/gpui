@@ -13,6 +13,7 @@ mod gpu_memory;
 mod gpu_specs;
 #[cfg(not(target_family = "wasm"))]
 mod renderer_choice;
+mod startup_log;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_custom_surface;
