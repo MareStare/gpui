@@ -279,6 +279,10 @@ impl WindowInvalidator {
         self.inner.borrow().draw_phase == DrawPhase::None
     }
 
+    pub fn draw_phase(&self) -> DrawPhase {
+        self.inner.borrow().draw_phase
+    }
+
     #[track_caller]
     pub fn debug_assert_paint(&self) {
         debug_assert!(
@@ -1068,6 +1072,8 @@ pub(crate) struct Frame {
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
     pub(crate) painted_images: Vec<RenderImageParams>,
+    /// The areas that the tooltips of this frame show in. With none, they show anywhere.
+    pub(crate) tooltip_confines: Vec<Bounds<Pixels>>,
     /// The count of the one-shot animations and springs that the frame draws
     /// before their end.
     pub(crate) animations: usize,
@@ -1085,6 +1091,7 @@ pub(crate) struct Frame {
 #[derive(Clone, Default)]
 pub(crate) struct PrepaintStateIndex {
     hitboxes_index: usize,
+    tooltip_confines_index: usize,
     tooltips_index: usize,
     deferred_draws_index: usize,
     dispatch_tree_index: usize,
@@ -1130,6 +1137,7 @@ impl Frame {
             tooltip_requests: Vec::new(),
             cursor_styles: Vec::new(),
             painted_images: Vec::new(),
+            tooltip_confines: Vec::new(),
             animations: 0,
 
             #[cfg(any(test, feature = "test-support"))]
@@ -1156,6 +1164,7 @@ impl Frame {
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
         self.painted_images.clear();
+        self.tooltip_confines.clear();
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
@@ -4173,6 +4182,30 @@ impl Window {
         self.captured_hitbox = None;
     }
 
+    /// Shows the tooltips of this frame only while the pointer is in `bounds`, or in the bounds
+    /// of another call in this frame. A popup that sits over the window calls this, so that no
+    /// tooltip of an element outside it covers it. Call this in the prepaint of each frame. A
+    /// hoverable tooltip that shows stays while the pointer is on the tooltip itself.
+    pub fn confine_tooltips(&mut self, bounds: Bounds<Pixels>) {
+        self.invalidator.debug_assert_prepaint();
+        self.next_frame.tooltip_confines.push(bounds);
+    }
+
+    /// Whether a tooltip may show with the pointer where it is: the pointer is in the areas that
+    /// the frame confines the tooltips to, if any. In prepaint, this reads the frame in draw,
+    /// else the frame on screen.
+    pub(crate) fn tooltips_may_show(&self) -> bool {
+        let frame = match self.invalidator.draw_phase() {
+            DrawPhase::Prepaint => &self.next_frame,
+            DrawPhase::None | DrawPhase::Focus | DrawPhase::Paint => &self.rendered_frame,
+        };
+        let confines = &frame.tooltip_confines;
+        confines.is_empty()
+            || confines
+                .iter()
+                .any(|bounds| bounds.contains(&self.mouse_position))
+    }
+
     /// Returns the hitbox that has captured the pointer, if any.
     pub fn captured_hitbox(&self) -> Option<HitboxId> {
         self.captured_hitbox
@@ -4805,6 +4838,7 @@ impl Window {
     pub(crate) fn prepaint_index(&self) -> PrepaintStateIndex {
         PrepaintStateIndex {
             hitboxes_index: self.next_frame.hitboxes.len(),
+            tooltip_confines_index: self.next_frame.tooltip_confines.len(),
             tooltips_index: self.next_frame.tooltip_requests.len(),
             deferred_draws_index: self.next_frame.deferred_draws.len(),
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
@@ -4819,6 +4853,10 @@ impl Window {
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
                 .cloned(),
+        );
+        self.next_frame.tooltip_confines.extend_from_slice(
+            &self.rendered_frame.tooltip_confines
+                [range.start.tooltip_confines_index..range.end.tooltip_confines_index],
         );
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
@@ -5090,6 +5128,9 @@ impl Window {
         let result = f(self);
         if result.is_err() {
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
+            self.next_frame
+                .tooltip_confines
+                .truncate(index.tooltip_confines_index);
             self.next_frame
                 .tooltip_requests
                 .truncate(index.tooltips_index);
