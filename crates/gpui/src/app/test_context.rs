@@ -415,6 +415,11 @@ impl TestAppContext {
         self.test_platform.simulate_new_path_selection(select_path);
     }
 
+    /// Simulates the failure of the platform's "Save" dialog.
+    pub fn simulate_new_path_failure(&self, error: crate::PathPromptError) {
+        self.test_platform.simulate_new_path_failure(error);
+    }
+
     /// Simulates responding to a `prompt_for_paths` ("Open") dialog.
     pub fn simulate_path_prompt_response(
         &self,
@@ -1340,11 +1345,11 @@ impl AnyWindowHandle {
 #[cfg(test)]
 mod tests {
     use crate::{
-        PathPromptOptions, SystemNotification, SystemNotificationAction,
+        PathPromptError, PathPromptOptions, SystemNotification, SystemNotificationAction,
         SystemNotificationResponse, TestAppContext,
     };
     use std::cell::RefCell;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
     #[gpui::test]
@@ -1609,5 +1614,20 @@ mod tests {
 
         let response = receiver.await.unwrap().unwrap();
         assert_eq!(response, None);
+    }
+
+    #[gpui::test]
+    async fn test_simulate_new_path_failure(cx: &mut TestAppContext) {
+        let receiver = cx.update(|cx| cx.prompt_for_new_path(Path::new("/a"), None));
+        assert!(cx.did_prompt_for_new_path());
+
+        cx.simulate_new_path_failure(PathPromptError::NoFileChooser("no portal".into()));
+        assert!(!cx.did_prompt_for_new_path());
+
+        let response = receiver.await.unwrap();
+        assert!(
+            matches!(response, Err(PathPromptError::NoFileChooser(_))),
+            "{response:?}"
+        );
     }
 }

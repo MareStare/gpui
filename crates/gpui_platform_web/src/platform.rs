@@ -11,8 +11,8 @@ use futures::channel::oneshot;
 use gpui::{
     Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardEntry, ClipboardItem,
     ClipboardReadError, ClipboardString, CursorStyle, DummyKeyboardMapper, ForegroundExecutor,
-    GestureTuning, Image, ImageFormat, Keymap, Menu, MenuItem, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformGestures, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    GestureTuning, Image, ImageFormat, Keymap, Menu, MenuItem, PathPromptError, PathPromptOptions,
+    Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout, PlatformKeyboardMapper,
     PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance,
     WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
@@ -478,12 +478,13 @@ impl Platform for WebPlatform {
     fn prompt_for_paths(
         &self,
         _options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>, PathPromptError>> {
         let (tx, rx) = oneshot::channel();
         tx.send(Err(anyhow::anyhow!(
             "prompt_for_paths is not supported on the web"
-        )))
-        .ok();
+        )
+        .into()))
+            .ok();
         rx
     }
 
@@ -491,12 +492,13 @@ impl Platform for WebPlatform {
         &self,
         _directory: &Path,
         _suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+    ) -> oneshot::Receiver<Result<Option<PathBuf>, PathPromptError>> {
         let (sender, receiver) = oneshot::channel();
         sender
             .send(Err(anyhow::anyhow!(
                 "prompt_for_new_path is not supported on the web"
-            )))
+            )
+            .into()))
             .ok();
         receiver
     }

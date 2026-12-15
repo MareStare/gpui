@@ -18,9 +18,10 @@ use futures::{
 };
 use gpui::{
     Action, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor, ClipboardItem, CursorStyle,
-    DummyKeyboardMapper, ForegroundExecutor, Keymap, Menu, MenuItem, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance, WindowParams,
+    DummyKeyboardMapper, ForegroundExecutor, Keymap, Menu, MenuItem, PathPromptError,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance,
+    WindowParams,
 };
 use gpui_platform_apple::{
     AppleDispatcher, keychain, main_thread_marker,
@@ -310,10 +311,12 @@ impl Platform for IosPlatform {
     fn prompt_for_paths(
         &self,
         _options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>, PathPromptError>> {
         let (tx, rx) = oneshot::channel();
         if tx
-            .send(Err(anyhow!("File picker not yet implemented for iOS")))
+            .send(Err(
+                anyhow!("File picker not yet implemented for iOS").into()
+            ))
             .is_err()
         {
             log::debug!("GPUI iOS: File picker receiver was dropped");
@@ -325,10 +328,12 @@ impl Platform for IosPlatform {
         &self,
         _directory: &Path,
         _suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+    ) -> oneshot::Receiver<Result<Option<PathBuf>, PathPromptError>> {
         let (tx, rx) = oneshot::channel();
         if tx
-            .send(Err(anyhow!("Save dialog not yet implemented for iOS")))
+            .send(Err(
+                anyhow!("Save dialog not yet implemented for iOS").into()
+            ))
             .is_err()
         {
             log::debug!("GPUI iOS: Save dialog receiver was dropped");

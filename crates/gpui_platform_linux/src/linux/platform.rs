@@ -33,10 +33,10 @@ use crate::linux::{
 };
 use gpui::{
     Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState, WindowAppearance,
-    WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu, PathPromptError,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState,
+    WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{Pixels, Point, px};
@@ -52,9 +52,51 @@ pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
 pub(crate) const KEYRING_LABEL: &str = "zed-github-account";
 
+/// Sorts the failure to send a request to the file chooser portal.
 #[cfg(any(feature = "wayland", feature = "x11"))]
-const FILE_PICKER_PORTAL_MISSING: &str =
-    "Couldn't open file picker due to missing xdg-desktop-portal implementation.";
+fn path_prompt_error(error: ashpd::Error) -> PathPromptError {
+    let no_file_chooser = match &error {
+        // The portal service runs, but no backend of it has a file chooser.
+        ashpd::Error::PortalNotFound(_) => true,
+        ashpd::Error::Zbus(error) | ashpd::Error::Portal(ashpd::PortalError::ZBus(error)) => {
+            is_no_portal_service(error)
+        }
+        _ => false,
+    };
+    if no_file_chooser {
+        PathPromptError::NoFileChooser(Box::new(error))
+    } else {
+        PathPromptError::Uncategorized(error.into())
+    }
+}
+
+/// Whether `error` tells that the session has no bus, or that its bus has
+/// no service with the name of the portal or cannot start that service.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn is_no_portal_service(error: &ashpd::zbus::Error) -> bool {
+    use ashpd::zbus::{self, DBusError as _};
+    use std::io::ErrorKind;
+
+    match error {
+        // The address of the session bus is invalid.
+        zbus::Error::Address(_) => true,
+        // The socket of the session bus is missing, or nothing listens there.
+        // Other errors of the socket come from a connection that worked.
+        zbus::Error::InputOutput(error) => {
+            matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            )
+        }
+        error => {
+            let error = zbus::fdo::Error::from(error.clone());
+            let name = error.name();
+            let name = name.as_str();
+            name == "org.freedesktop.DBus.Error.ServiceUnknown"
+                || name.starts_with("org.freedesktop.DBus.Error.Spawn.")
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct PlatformHandlers {
@@ -818,7 +860,7 @@ impl Platform for LinuxPlatform {
     fn prompt_for_paths(
         &self,
         options: PathPromptOptions,
-    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>, PathPromptError>> {
         let (done_tx, done_rx) = oneshot::channel();
 
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
@@ -847,12 +889,8 @@ impl Platform for LinuxPlatform {
                     .await
                 {
                     Ok(request) => request,
-                    Err(err) => {
-                        let result = match err {
-                            ashpd::Error::PortalNotFound(_) => anyhow!(FILE_PICKER_PORTAL_MISSING),
-                            err => err.into(),
-                        };
-                        let _ = done_tx.send(Err(result));
+                    Err(error) => {
+                        let _ = done_tx.send(Err(path_prompt_error(error)));
                         return;
                     }
                 };
@@ -867,7 +905,7 @@ impl Platform for LinuxPlatform {
                             .collect::<Vec<_>>(),
                     )),
                     Err(ashpd::Error::Response(_)) => Ok(None),
-                    Err(e) => Err(e.into()),
+                    Err(error) => Err(PathPromptError::Uncategorized(error.into())),
                 };
                 let _ = done_tx.send(result);
             })
@@ -879,7 +917,7 @@ impl Platform for LinuxPlatform {
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
-    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+    ) -> oneshot::Receiver<Result<Option<PathBuf>, PathPromptError>> {
         let (done_tx, done_rx) = oneshot::channel();
 
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
@@ -909,14 +947,8 @@ impl Platform for LinuxPlatform {
 
                     let request = match request_builder.send().await {
                         Ok(request) => request,
-                        Err(err) => {
-                            let result = match err {
-                                ashpd::Error::PortalNotFound(_) => {
-                                    anyhow!(FILE_PICKER_PORTAL_MISSING)
-                                }
-                                err => err.into(),
-                            };
-                            let _ = done_tx.send(Err(result));
+                        Err(error) => {
+                            let _ = done_tx.send(Err(path_prompt_error(error)));
                             return;
                         }
                     };
@@ -928,7 +960,7 @@ impl Platform for LinuxPlatform {
                             .and_then(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
                             .and_then(|uri: url::Url| uri.to_file_path().ok())),
                         Err(ashpd::Error::Response(_)) => Ok(None),
-                        Err(e) => Err(e.into()),
+                        Err(error) => Err(PathPromptError::Uncategorized(error.into())),
                     };
                     let _ = done_tx.send(result);
                 }
@@ -2025,6 +2057,67 @@ mod tests {
             writer.join().unwrap();
             assert_eq!(bytes, payload);
         }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn a_missing_portal_is_no_file_chooser() -> anyhow::Result<()> {
+        use ashpd::zbus;
+
+        let no_backend = ashpd::Error::PortalNotFound(zbus::names::OwnedInterfaceName::try_from(
+            "org.freedesktop.portal.FileChooser",
+        )?);
+        let call = zbus::message::Message::method_call("/", "OpenFile")?.build(&())?;
+        let no_service = ashpd::Error::Portal(ashpd::PortalError::ZBus(zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.ServiceUnknown")?,
+            Some(
+                "The name org.freedesktop.portal.Desktop was not provided by any .service files"
+                    .into(),
+            ),
+            call.clone(),
+        )));
+        let no_start = ashpd::Error::Portal(ashpd::PortalError::ZBus(zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.Spawn.ChildExited")?,
+            Some("Process org.freedesktop.portal.Desktop exited with status 1".into()),
+            call.clone(),
+        )));
+        let io_error = |kind| {
+            ashpd::Error::Zbus(zbus::Error::InputOutput(std::sync::Arc::new(
+                std::io::Error::from(kind),
+            )))
+        };
+        let no_bus = io_error(std::io::ErrorKind::NotFound);
+        let no_bus_listener = io_error(std::io::ErrorKind::ConnectionRefused);
+        let lost_bus = io_error(std::io::ErrorKind::BrokenPipe);
+        let no_bus_address = ashpd::Error::Zbus(zbus::Error::Address("no session bus".into()));
+        let other = ashpd::Error::Portal(ashpd::PortalError::ZBus(zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.AccessDenied")?,
+            None,
+            call,
+        )));
+
+        for error in [
+            no_backend,
+            no_service,
+            no_start,
+            no_bus,
+            no_bus_listener,
+            no_bus_address,
+        ] {
+            let error = path_prompt_error(error);
+            assert!(
+                matches!(error, PathPromptError::NoFileChooser(_)),
+                "{error:?}"
+            );
+        }
+        for error in [other, lost_bus] {
+            let error = path_prompt_error(error);
+            assert!(
+                matches!(error, PathPromptError::Uncategorized(_)),
+                "{error:?}"
+            );
+        }
+        Ok(())
     }
 }
 
