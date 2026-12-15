@@ -228,7 +228,12 @@ struct WgpuRendererCore {
     /// Read by the headless renderer to create its render target.
     #[cfg(all(
         not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
+        any(
+            test,
+            feature = "bench-support",
+            feature = "test-support",
+            feature = "headless"
+        )
     ))]
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
@@ -1303,7 +1308,12 @@ impl WgpuRendererCore {
             depth_texture: None,
             #[cfg(all(
                 not(target_family = "wasm"),
-                any(test, feature = "bench-support", feature = "test-support")
+                any(
+                    test,
+                    feature = "bench-support",
+                    feature = "test-support",
+                    feature = "headless"
+                )
             ))]
             target_format,
             max_texture_size,
@@ -2269,7 +2279,12 @@ impl WgpuRenderer {
 
 #[cfg(all(
     not(target_family = "wasm"),
-    any(test, feature = "bench-support", feature = "test-support")
+    any(
+        test,
+        feature = "bench-support",
+        feature = "test-support",
+        feature = "headless"
+    )
 ))]
 struct HeadlessRenderTarget {
     texture: wgpu::Texture,
@@ -2278,7 +2293,12 @@ struct HeadlessRenderTarget {
 
 #[cfg(all(
     not(target_family = "wasm"),
-    any(test, feature = "bench-support", feature = "test-support")
+    any(
+        test,
+        feature = "bench-support",
+        feature = "test-support",
+        feature = "headless"
+    )
 ))]
 impl HeadlessRenderTarget {
     fn size(&self) -> Size<DevicePixels> {
@@ -2291,7 +2311,12 @@ impl HeadlessRenderTarget {
 
 #[cfg(all(
     not(target_family = "wasm"),
-    any(test, feature = "bench-support", feature = "test-support")
+    any(
+        test,
+        feature = "bench-support",
+        feature = "test-support",
+        feature = "headless"
+    )
 ))]
 pub struct WgpuHeadlessRenderer {
     context: WgpuContext,
@@ -2515,10 +2540,7 @@ impl QueryPool {
     }
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    any(test, feature = "bench-support", feature = "test-support")
-))]
+#[cfg(any(test, headless_renderer))]
 impl WgpuHeadlessRenderer {
     pub fn new() -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
@@ -2759,10 +2781,7 @@ impl WgpuHeadlessRenderer {
     }
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    any(test, feature = "bench-support", feature = "test-support")
-))]
+#[cfg(any(test, headless_renderer))]
 impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
     fn render_scene_to_image(
         &mut self,

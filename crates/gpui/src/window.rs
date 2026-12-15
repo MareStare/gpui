@@ -71,6 +71,8 @@ use uuid::Uuid;
 
 pub(crate) mod a11y;
 mod native_view;
+#[cfg(any(test, gpui_element_names))]
+mod painted_texts;
 mod prompts;
 mod tooltip_place;
 
@@ -1109,10 +1111,10 @@ pub(crate) struct Frame {
     /// The count of the one-shot animations and springs that the frame draws
     /// before their end.
     pub(crate) animations: usize,
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
-    #[cfg(any(test, feature = "test-support"))]
-    debug_bounds_records: Vec<(String, Bounds<Pixels>)>,
+    #[cfg(any(test, gpui_element_names))]
+    named_elements: Vec<NamedElement>,
+    #[cfg(any(test, gpui_element_names))]
+    painted_texts: painted_texts::PaintedTexts,
     /// Each quad as its element painted it, before the scene splits it.
     #[cfg(any(test, feature = "test-support"))]
     painted_quads: Vec<Quad>,
@@ -1136,11 +1138,76 @@ pub(crate) struct PrepaintStateIndex {
     animations: usize,
 }
 
+/// The name of an element in the records of a frame.
+#[cfg(any(test, gpui_element_names))]
+#[derive(Clone)]
+pub(crate) enum ElementName {
+    /// The debug selector of the element.
+    Selector(SharedString),
+    /// The id of an element that takes presses. Its text is made on the first read.
+    Id(ElementId, std::cell::OnceCell<SharedString>),
+}
+
+#[cfg(any(test, gpui_element_names))]
+impl ElementName {
+    pub(crate) fn id(id: ElementId) -> Self {
+        Self::Id(id, std::cell::OnceCell::new())
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Selector(selector) => selector,
+            Self::Id(id, text) => text.get_or_init(|| id.to_string().into()),
+        }
+    }
+}
+
+/// A named element of a frame.
+#[cfg(any(test, gpui_element_names))]
+#[derive(Clone)]
+pub(crate) struct NamedElement {
+    name: ElementName,
+    bounds: Bounds<Pixels>,
+    /// The part of `bounds` inside the content masks of the ancestors of the element.
+    visible: Bounds<Pixels>,
+    /// The painted texts of the frame that the element and its descendants paint.
+    texts: painted_texts::TextRange,
+}
+
+/// A named element of the most recently rendered frame.
+#[cfg(any(test, gpui_element_names))]
+pub struct PaintedElement<'a> {
+    frame: &'a Frame,
+    element: &'a NamedElement,
+}
+
+#[cfg(any(test, gpui_element_names))]
+impl<'a> PaintedElement<'a> {
+    /// The debug selector of the element, or the id of an element that takes presses.
+    pub fn name(&self) -> &'a str {
+        self.element.name.as_str()
+    }
+
+    /// The part of the bounds of the element inside the content masks of its ancestors.
+    pub fn visible_bounds(&self) -> Bounds<Pixels> {
+        self.element.visible
+    }
+
+    /// Each line of shaped text that the element and its descendants paint, in paint order,
+    /// joined with line breaks. A line that a content mask clips counts. A deferred descendant
+    /// paints after the element and is left out.
+    pub fn text(&self) -> String {
+        self.frame.painted_texts.join(&self.element.texts)
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
     scene_index: usize,
-    #[cfg(any(test, feature = "test-support"))]
-    debug_bounds_index: usize,
+    #[cfg(any(test, gpui_element_names))]
+    named_elements_index: usize,
+    #[cfg(any(test, gpui_element_names))]
+    painted_texts_index: painted_texts::TextMark,
     #[cfg(any(test, feature = "test-support"))]
     painted_quads_index: usize,
     mouse_listeners_index: usize,
@@ -1154,10 +1221,49 @@ pub(crate) struct PaintIndex {
 }
 
 impl Frame {
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
-        self.debug_bounds.insert(selector.clone(), bounds);
-        self.debug_bounds_records.push((selector, bounds));
+    /// Records an element with a name and gives its index. The element takes the text that
+    /// paints until its paint ends.
+    #[cfg(any(test, gpui_element_names))]
+    pub(crate) fn record_named_element(
+        &mut self,
+        name: ElementName,
+        bounds: Bounds<Pixels>,
+        visible: Bounds<Pixels>,
+    ) -> usize {
+        self.named_elements.push(NamedElement {
+            name,
+            bounds,
+            visible,
+            texts: self.painted_texts.start(),
+        });
+        self.named_elements.len() - 1
+    }
+
+    /// Ends the paint of the named element at `index`.
+    #[cfg(any(test, gpui_element_names))]
+    pub(crate) fn end_named_element(&mut self, index: usize) {
+        let texts = &mut self.named_elements[index].texts;
+        self.painted_texts.end(texts);
+    }
+
+    /// Copies the named elements of the paint `range` of the `rendered` frame, with their texts.
+    #[cfg(any(test, gpui_element_names))]
+    fn reuse_named_elements(&mut self, rendered: &Frame, range: &Range<PaintIndex>) {
+        let elements = &rendered.named_elements
+            [range.start.named_elements_index..range.end.named_elements_index];
+        let texts = range.start.painted_texts_index..range.end.painted_texts_index;
+        let moved = self.painted_texts.reuse(&rendered.painted_texts, texts);
+        self.named_elements
+            .extend(elements.iter().map(|element| NamedElement {
+                texts: moved(&element.texts),
+                ..element.clone()
+            }));
+    }
+
+    /// Records the text of a line that paints.
+    #[cfg(any(test, gpui_element_names))]
+    pub(crate) fn record_painted_text(&mut self, text: &SharedString) {
+        self.painted_texts.push(text);
     }
 
     /// Records that the draw of `view` in this frame accessed `entities`.
@@ -1189,10 +1295,10 @@ impl Frame {
             tooltip_floor: PrepaintStateIndex::default(),
             animations: 0,
 
-            #[cfg(any(test, feature = "test-support"))]
-            debug_bounds: FxHashMap::default(),
-            #[cfg(any(test, feature = "test-support"))]
-            debug_bounds_records: Vec::new(),
+            #[cfg(any(test, gpui_element_names))]
+            named_elements: Vec::new(),
+            #[cfg(any(test, gpui_element_names))]
+            painted_texts: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             painted_quads: Vec::new(),
 
@@ -1226,12 +1332,13 @@ impl Frame {
         self.focus = None;
         self.animations = 0;
 
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, gpui_element_names))]
         {
-            self.debug_bounds.clear();
-            self.debug_bounds_records.clear();
-            self.painted_quads.clear();
+            self.named_elements.clear();
+            self.painted_texts.clear();
         }
+        #[cfg(any(test, feature = "test-support"))]
+        self.painted_quads.clear();
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         {
@@ -3737,14 +3844,41 @@ impl Window {
         &self.rendered_frame.scene
     }
 
-    /// Returns the bounds of the element with the given debug selector in the most recently
-    /// rendered frame.
-    ///
-    /// Returns `None` in builds without `debug_assertions`, which don't record
-    /// selectors; see [`crate::InteractiveElement::debug_selector`].
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn debug_bounds(&self, selector: &str) -> Option<Bounds<Pixels>> {
-        self.rendered_frame.debug_bounds.get(selector).copied()
+    /// Each element with a name in the most recently rendered frame, in paint order. The name of
+    /// an element is its debug selector, or the id of an element that takes presses. An element
+    /// with no visible part is left out. One name can show several times.
+    #[cfg(any(test, gpui_element_names))]
+    pub fn named_elements(&self) -> impl Iterator<Item = PaintedElement<'_>> {
+        let frame = &self.rendered_frame;
+        frame
+            .named_elements
+            .iter()
+            .filter(|element| !element.visible.is_empty())
+            .map(move |element| PaintedElement { frame, element })
+    }
+
+    /// The bounds of the element with the name in the most recently rendered frame. When several
+    /// elements have the name, it gives the one painted last. The name of an element is its debug
+    /// selector, or the id of an element that takes presses. See
+    /// [`crate::InteractiveElement::debug_selector`] for the builds that record names.
+    #[cfg(any(test, gpui_element_names))]
+    pub fn debug_bounds(&self, name: &str) -> Option<Bounds<Pixels>> {
+        self.rendered_frame
+            .named_elements
+            .iter()
+            .rev()
+            .find(|element| element.name.as_str() == name)
+            .map(|element| element.bounds)
+    }
+
+    /// The name and the bounds of each element with a name in the most recently rendered frame,
+    /// in paint order.
+    #[cfg(test)]
+    pub(crate) fn all_debug_bounds(&self) -> impl Iterator<Item = (&str, Bounds<Pixels>)> {
+        self.rendered_frame
+            .named_elements
+            .iter()
+            .map(|element| (element.name.as_str(), element.bounds))
     }
 
     /// Returns the quads of the most recently rendered frame, so tests can assert on
@@ -5114,8 +5248,10 @@ impl Window {
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
             scene_index: self.next_frame.scene.len(),
-            #[cfg(any(test, feature = "test-support"))]
-            debug_bounds_index: self.next_frame.debug_bounds_records.len(),
+            #[cfg(any(test, gpui_element_names))]
+            named_elements_index: self.next_frame.named_elements.len(),
+            #[cfg(any(test, gpui_element_names))]
+            painted_texts_index: self.next_frame.painted_texts.mark(),
             #[cfg(any(test, feature = "test-support"))]
             painted_quads_index: self.next_frame.painted_quads.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
@@ -5131,13 +5267,9 @@ impl Window {
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
         // Cached elements still exist in the frame even when their paint methods don't run.
-        #[cfg(any(test, feature = "test-support"))]
-        for (selector, bounds) in &self.rendered_frame.debug_bounds_records
-            [range.start.debug_bounds_index..range.end.debug_bounds_index]
-        {
-            self.next_frame
-                .record_debug_bounds(selector.clone(), *bounds);
-        }
+        #[cfg(any(test, gpui_element_names))]
+        self.next_frame
+            .reuse_named_elements(&self.rendered_frame, &range);
         #[cfg(any(test, feature = "test-support"))]
         self.next_frame.painted_quads.extend_from_slice(
             &self.rendered_frame.painted_quads
@@ -9943,6 +10075,98 @@ mod tests {
             assert_eq!(shadow.shape_bounds, bounds.scale(scale));
         })
         .unwrap();
+    }
+
+    struct TextCell {
+        renders: usize,
+    }
+
+    impl Render for TextCell {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            div().debug_selector(|| "CELL".into()).child("cell")
+        }
+    }
+
+    struct TextRow {
+        leads: Vec<&'static str>,
+        cell: Entity<TextCell>,
+    }
+
+    impl Render for TextRow {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .debug_selector(|| "ROW".into())
+                // The leads paint before the cell and leave its place as it is.
+                .child(
+                    div()
+                        .absolute()
+                        .children(self.leads.iter().map(|lead| div().child(*lead))),
+                )
+                .child(
+                    self.cell
+                        .clone()
+                        .cached(StyleRefinement::default().w(px(100.)).h(px(20.))),
+                )
+                // An empty line shows nothing and takes no line of the text.
+                .child("")
+                .child(
+                    div()
+                        .debug_selector(|| "HIDDEN".into())
+                        .invisible()
+                        .child("hidden"),
+                )
+                .child("tail")
+        }
+    }
+
+    /// A named element takes the text that it and its descendants paint, also in a frame that
+    /// reuses the paint of a cached view after other text.
+    #[gpui::test]
+    fn test_named_elements_take_their_painted_text(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), |_, cx| TextRow {
+            leads: vec!["lead"],
+            cell: cx.new(|_| TextCell { renders: 0 }),
+        });
+        cx.run_until_parked();
+        let text = |cx: &mut TestAppContext, name: &str| {
+            window
+                .update(cx, |_, window, _| {
+                    let mut named = window.named_elements().filter(|e| e.name() == name);
+                    let text = named.next().map(|element| element.text());
+                    assert!(named.next().is_none(), "one {name}");
+                    text
+                })
+                .unwrap()
+        };
+        assert_eq!(text(cx, "ROW").as_deref(), Some("lead\ncell\ntail"));
+        assert_eq!(text(cx, "CELL").as_deref(), Some("cell"));
+        assert_eq!(text(cx, "HIDDEN"), None, "a hidden element shows no part");
+        let hidden_bounds = window
+            .update(cx, |_, window, _| window.debug_bounds("HIDDEN"))
+            .unwrap();
+        assert!(hidden_bounds.is_some(), "a hidden element keeps its bounds");
+        let renders = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |row, _, cx| row.cell.read(cx).renders)
+                .unwrap()
+        };
+        let first_renders = renders(cx);
+
+        window
+            .update(cx, |row, _, cx| {
+                row.leads.push("more");
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(text(cx, "ROW").as_deref(), Some("lead\nmore\ncell\ntail"));
+        assert_eq!(text(cx, "CELL").as_deref(), Some("cell"));
+        assert_eq!(
+            renders(cx),
+            first_renders,
+            "the frame reuses the paint of the cell"
+        );
     }
 
     #[gpui::test]

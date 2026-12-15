@@ -4,8 +4,8 @@ use crate::{
     PathPromptError, Platform, PlatformDisplay, PlatformHeadlessRenderer, PlatformKeyboardLayout,
     PlatformKeyboardMapper, PlatformTextSystem, PromptButton, ScreenCaptureFrame,
     ScreenCaptureSource, ScreenCaptureStream, SharedString, SourceMetadata, SystemNotification,
-    SystemNotificationResponse, Task, TestDisplay, TestWindow, ThermalState, WindowAppearance,
-    WindowParams, size,
+    SystemNotificationResponse, Task, TestDisplay, TestWindow, TestWindowState, ThermalState,
+    WindowAppearance, WindowParams, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::{DisplayId, NoopTextSystem, PathPromptOptions};
@@ -24,6 +24,9 @@ use std::{
     },
     time::Duration,
 };
+
+/// The scale of the windows of the tests.
+const TEST_SCALE_FACTOR: f32 = 2.0;
 
 /// TestPlatform implements the Platform trait for use in tests.
 pub(crate) struct TestPlatform {
@@ -57,6 +60,12 @@ pub(crate) struct TestPlatform {
     headless_renderer_factory:
         Option<Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>>,
     weak: Weak<Self>,
+    /// The windows that the run loop delivers frames to. `None` while the platform does not
+    /// run.
+    pub(super) windows: RefCell<Option<Vec<Weak<Mutex<TestWindowState>>>>>,
+    pub(super) window_scale_factor: Cell<f32>,
+    pub(super) quitting: Cell<bool>,
+    pub(super) quit_callback: RefCell<Option<Box<dyn FnMut() -> bool>>>,
     menus: RefCell<Vec<OwnedMenu>>,
     pub(crate) app_lifecycle_callback: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>>,
     pub(crate) memory_warning_callback: RefCell<Option<Box<dyn FnMut()>>>,
@@ -130,6 +139,15 @@ pub(crate) struct TestPrompts {
 }
 
 impl TestPlatform {
+    /// Whether the platform runs work in real time, on a pool of threads, as the benchmarks
+    /// and the headless apps do. A wake of a window then schedules its frame.
+    pub(crate) fn is_real_time(&self) -> bool {
+        self.foreground_executor
+            .dispatcher()
+            .as_threaded()
+            .is_some()
+    }
+
     #[cfg(test)]
     pub(crate) fn cursor_style(&self) -> CursorStyle {
         *self.active_cursor.lock()
@@ -280,6 +298,10 @@ impl TestPlatform {
             idle_sleep_prevention_delay: Cell::new(Duration::ZERO),
             idle_sleep_prevention_fails: Cell::new(false),
             weak: weak.clone(),
+            windows: RefCell::new(None),
+            window_scale_factor: Cell::new(TEST_SCALE_FACTOR),
+            quitting: Cell::new(false),
+            quit_callback: RefCell::default(),
             opened_url: Default::default(),
             opened_path: Default::default(),
             system_notifications: Default::default(),
@@ -560,11 +582,13 @@ impl Platform for TestPlatform {
         }
     }
 
-    fn run(&self, _on_finish_launching: Box<dyn FnOnce()>) {
-        unimplemented!()
+    fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
+        self.run_in_real_time(on_finish_launching);
     }
 
-    fn quit(&self) {}
+    fn quit(&self) {
+        self.quitting.set(true);
+    }
 
     fn restart(&self, path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
         if let Some(tx) = self.expect_restart.take() {
@@ -656,7 +680,11 @@ impl Platform for TestPlatform {
             self.primary_display()
                 .unwrap_or_else(|| Rc::new(TestDisplay::new())),
             renderer,
+            self.window_scale_factor.get(),
         );
+        if let Some(windows) = self.windows.borrow_mut().as_mut() {
+            windows.push(Rc::downgrade(&window.0));
+        }
         Ok(Box::new(window))
     }
 
@@ -668,9 +696,7 @@ impl Platform for TestPlatform {
         *self.opened_url.borrow_mut() = Some(url.to_string())
     }
 
-    fn on_open_urls(&self, _callback: Box<dyn FnMut(Vec<String>)>) {
-        unimplemented!()
-    }
+    fn on_open_urls(&self, _callback: Box<dyn FnMut(Vec<String>)>) {}
 
     /// Queues the prompt so a test can later answer it through
     /// [`Self::simulate_path_prompt_response`].
@@ -729,11 +755,11 @@ impl Platform for TestPlatform {
         true
     }
 
-    fn reveal_path(&self, _path: &std::path::Path) {
-        unimplemented!()
-    }
+    fn reveal_path(&self, _path: &std::path::Path) {}
 
-    fn on_quit(&self, _callback: Box<dyn FnMut() -> bool>) {}
+    fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
+        *self.quit_callback.borrow_mut() = Some(callback);
+    }
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {
         unimplemented!()

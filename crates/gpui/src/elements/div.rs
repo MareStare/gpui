@@ -93,6 +93,23 @@ impl<T: 'static> DragMoveEvent<T> {
 }
 
 impl Interactivity {
+    /// The name of the element in the records of the frame: its debug selector, or the id of an
+    /// element that takes presses.
+    #[cfg(any(test, gpui_element_names))]
+    fn element_name(&self) -> Option<crate::window::ElementName> {
+        use crate::window::ElementName;
+
+        if let Some(selector) = &self.debug_selector {
+            return Some(ElementName::Selector(selector.clone()));
+        }
+        let takes_presses = !self.click_listeners.is_empty()
+            || !self.aux_click_listeners.is_empty()
+            || !self.mouse_down_listeners.is_empty()
+            || self.drag_listener.is_some();
+        let id = self.element_id.as_ref().filter(|_| takes_presses)?;
+        Some(ElementName::id(id.clone()))
+    }
+
     /// Create an `Interactivity`, capturing the caller location in debug mode.
     #[cfg(any(feature = "inspector", debug_assertions))]
     #[track_caller]
@@ -939,25 +956,27 @@ pub trait InteractiveElement: Sized {
         self
     }
 
-    /// Set a key that can be used to look up this element's bounds
-    /// in the [`crate::VisualTestContext::debug_bounds`] map.
+    /// Set a name that can be used to look up this element's bounds with
+    /// [`crate::Window::debug_bounds`] and [`crate::Window::named_elements`].
     ///
-    /// Selectors are only recorded in debug builds with the `test-support`
-    /// feature. Elsewhere this is a no-op, so `test-support` can stay enabled
-    /// in release builds without the per-frame cost.
-    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+    /// Selectors are recorded with the `headless` feature, and in debug builds
+    /// with the `test-support` feature. Elsewhere this is a no-op, so
+    /// `test-support` can stay enabled in release builds without the per-frame
+    /// cost.
+    #[cfg(any(test, gpui_element_names))]
     fn debug_selector(mut self, f: impl FnOnce() -> String) -> Self {
-        self.interactivity().debug_selector = Some(f());
+        self.interactivity().debug_selector = Some(f().into());
         self
     }
 
-    /// Set a key that can be used to look up this element's bounds
-    /// in the [`crate::VisualTestContext::debug_bounds`] map.
+    /// Set a name that can be used to look up this element's bounds with
+    /// [`crate::Window::debug_bounds`] and [`crate::Window::named_elements`].
     ///
-    /// Selectors are only recorded in debug builds with the `test-support`
-    /// feature. Elsewhere this is a no-op, so `test-support` can stay enabled
-    /// in release builds without the per-frame cost.
-    #[cfg(not(any(test, all(debug_assertions, feature = "test-support"))))]
+    /// Selectors are recorded with the `headless` feature, and in debug builds
+    /// with the `test-support` feature. Elsewhere this is a no-op, so
+    /// `test-support` can stay enabled in release builds without the per-frame
+    /// cost.
+    #[cfg(not(any(test, gpui_element_names)))]
     #[inline]
     fn debug_selector(self, _: impl FnOnce() -> String) -> Self {
         self
@@ -2392,8 +2411,8 @@ pub struct Interactivity {
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
 
-    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
-    pub(crate) debug_selector: Option<String>,
+    #[cfg(any(test, gpui_element_names))]
+    pub(crate) debug_selector: Option<SharedString>,
 }
 
 impl Interactivity {
@@ -2736,12 +2755,16 @@ impl Interactivity {
 
                 let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
 
-                #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
-                if let Some(debug_selector) = &self.debug_selector {
+                #[cfg(any(test, gpui_element_names))]
+                let named = self.element_name().map(|name| {
+                    let visible = match style.visibility {
+                        Visibility::Visible => bounds.intersect(&window.content_mask().bounds),
+                        Visibility::Hidden => Bounds::default(),
+                    };
                     window
                         .next_frame
-                        .record_debug_bounds(debug_selector.clone(), bounds);
-                }
+                        .record_named_element(name, bounds, visible)
+                });
 
                 self.paint_hover_group_handler(window, cx);
 
@@ -2848,6 +2871,11 @@ impl Interactivity {
                         });
                     });
                 });
+
+                #[cfg(any(test, gpui_element_names))]
+                if let Some(named) = named {
+                    window.next_frame.end_named_element(named);
+                }
 
                 ((), element_state)
             },

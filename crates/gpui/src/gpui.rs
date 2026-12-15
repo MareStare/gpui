@@ -73,8 +73,7 @@ mod hot_reload;
     target_os = "windows",
     target_os = "linux",
     target_family = "wasm",
-    feature = "test-support",
-    feature = "bench-support"
+    gpui_test_platform
 ))]
 pub mod queue;
 

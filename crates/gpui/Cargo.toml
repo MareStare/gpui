@@ -28,6 +28,9 @@ test-support = [
     "dep:web-time",
 ]
 bench-support = ["profiler", "dep:criterion", "dep:bench_metrics"]
+# Runs an app in real time on the test platform, with no OS window. See
+# `headless_platform`.
+headless = []
 # Preserve the published feature name while consumers migrate to `bench-support`.
 bench = ["bench-support"]
 inspector = ["gpui_macros/inspector"]

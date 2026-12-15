@@ -117,6 +117,7 @@ impl TestWindow {
         platform: Weak<TestPlatform>,
         display: Rc<dyn PlatformDisplay>,
         renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
+        scale_factor: f32,
     ) -> Self {
         let sprite_atlas: Arc<dyn PlatformAtlas> = match &renderer {
             Some(r) => r.sprite_atlas(),
@@ -166,8 +167,7 @@ impl TestWindow {
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
             is_fullscreen: false,
-            // Preserve the test platform's historical 2x default.
-            scale_factor: 2.0,
+            scale_factor,
             appearance: WindowAppearance::Light,
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
@@ -665,12 +665,16 @@ impl PlatformWindow for TestWindow {
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         // Tests can inspect wakes without delivering a frame synchronously.
         let frame_wake_count = self.0.lock().frame_wake_count.clone();
-        #[cfg(feature = "bench-support")]
-        let window = Rc::downgrade(&self.0);
+        let real_time = self
+            .0
+            .lock()
+            .platform
+            .upgrade()
+            .is_some_and(|platform| platform.is_real_time());
+        let window = real_time.then(|| Rc::downgrade(&self.0));
         Some(Rc::new(move || {
             frame_wake_count.set(frame_wake_count.get() + 1);
-            #[cfg(feature = "bench-support")]
-            if let Some(window) = window.upgrade() {
+            if let Some(window) = window.as_ref().and_then(Weak::upgrade) {
                 TestWindow(window).schedule_frame();
             }
         }))

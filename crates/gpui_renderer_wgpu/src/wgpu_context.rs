@@ -181,10 +181,7 @@ impl WgpuContext {
         ))
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
+    #[cfg(any(test, headless_renderer))]
     pub(crate) fn new_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         // Creating a device takes tens of milliseconds, and benchmarks create a headless
         // renderer for every window they open, so the process shares one device until it
@@ -203,13 +200,32 @@ impl WgpuContext {
         Ok(created)
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
+    /// The instance of all headless devices of the process. It has each backend, so that a
+    /// headless device can draw on macOS and Windows too.
+    ///
+    /// A second instance can crash the Vulkan loader. The loader changes the driver
+    /// list of an instance as it creates the instance and as it first lists its physical
+    /// devices. It does this without the lock under which a call on any device reads the
+    /// driver lists of all instances.
+    /// <https://github.com/KhronosGroup/Vulkan-Loader/blob/32fcb949e253cbeb40cda7ea76122b492db579ae/loader/loader.c#L7022-L7088>
+    /// <https://github.com/KhronosGroup/Vulkan-Loader/blob/32fcb949e253cbeb40cda7ea76122b492db579ae/loader/loader.c#L1628-L1650>
+    #[cfg(any(test, headless_renderer))]
+    pub(crate) fn headless_instance() -> wgpu::Instance {
+        static INSTANCE: std::sync::LazyLock<wgpu::Instance> =
+            std::sync::LazyLock::new(|| WgpuContext::instance_of(wgpu::Backends::all(), None));
+        INSTANCE.clone()
+    }
+
+    #[cfg(any(test, headless_renderer))]
     fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
-        let instance = Self::instance(None);
+        let instance = Self::headless_instance();
         let device_id_filter = Self::device_id_filter();
+        // The GL adapters of one instance share one EGL context. wgpu makes that context
+        // current when it drops an adapter, without the lock of the context. So two threads
+        // that drop the adapters they did not pick fail with `EGL_BAD_ACCESS`. No wgpu issue
+        // is filed for it.
+        static ADAPTER_LIST: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let adapter_list = ADAPTER_LIST.lock();
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
             gpui::block_on(async {
                 let mut adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
@@ -255,6 +271,7 @@ impl WgpuContext {
 
                 anyhow::bail!("No usable headless GPU adapter found")
             })?;
+        drop(adapter_list);
 
         Ok((
             Self::from_native_adapter_and_device(
@@ -269,10 +286,7 @@ impl WgpuContext {
         ))
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
+    #[cfg(any(test, headless_renderer))]
     /// Both candidates are 8-bit RGBA-ordered or BGRA-ordered formats: headless readback
     /// copies rows as 4 bytes per pixel and only swizzles, so no other formats may be added
     /// here without updating it.
@@ -490,8 +504,16 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        Self::instance_of(wgpu::Backends::VULKAN | wgpu::Backends::GL, display)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn instance_of(
+        backends: wgpu::Backends,
+        display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
+    ) -> wgpu::Instance {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            backends,
             flags: wgpu::InstanceFlags::default(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),

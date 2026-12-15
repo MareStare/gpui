@@ -16,6 +16,23 @@ fn main() {
         println!("cargo::rustc-cfg=gpui_leak_detection");
     }
 
+    let feature = |name: &str| std::env::var_os(format!("CARGO_FEATURE_{name}")).is_some();
+
+    // The test platform runs the tests, the benchmarks and the headless apps.
+    println!("cargo::rustc-check-cfg=cfg(gpui_test_platform)");
+    if feature("TEST_SUPPORT") || feature("BENCH_SUPPORT") || feature("HEADLESS") {
+        println!("cargo::rustc-cfg=gpui_test_platform");
+    }
+
+    // The frame records the name of each named element, which costs time in each frame.
+    // A headless app finds its elements by name in every build. `test-support` records
+    // the names only in debug builds, so that it stays cheap in release builds.
+    println!("cargo::rustc-check-cfg=cfg(gpui_element_names)");
+    let debug_assertions = std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some();
+    if feature("HEADLESS") || (feature("TEST_SUPPORT") && debug_assertions) {
+        println!("cargo::rustc-cfg=gpui_element_names");
+    }
+
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
     // Hot reloading is limited to debug builds so the feature can't ship in release binaries,

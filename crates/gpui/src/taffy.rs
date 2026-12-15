@@ -1219,10 +1219,8 @@ mod tests {
                     window.draw(cx).clear(cx);
                     let observation = (!rebuild).then(|| after_cached(window));
                     let mut bounds = window
-                        .rendered_frame
-                        .debug_bounds
-                        .iter()
-                        .map(|(selector, bounds)| (selector.clone(), *bounds))
+                        .all_debug_bounds()
+                        .map(|(selector, bounds)| (selector.to_owned(), bounds))
                         .collect::<Vec<_>>();
                     bounds.sort_by(|a, b| a.0.cmp(&b.0));
                     (bounds, observation)

@@ -1,11 +1,11 @@
 use std::{
     collections::BinaryHeap,
-    sync::Arc,
+    sync::{Arc, Weak},
     thread,
     time::{Duration, Instant},
 };
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::{
     PlatformDispatcher, Priority, RunnableVariant, profiler,
@@ -26,12 +26,16 @@ const MIN_THREADS: usize = 2;
 /// single thread with a virtual clock, work dispatched through this dispatcher
 /// executes with production concurrency.
 pub struct ThreadedDispatcher {
-    background_sender: PriorityQueueSender<RunnableVariant>,
+    /// None after the shutdown.
+    background_sender: RwLock<Option<PriorityQueueSender<RunnableVariant>>>,
     main_sender: PriorityQueueSender<RunnableVariant>,
     main_receiver: Mutex<PriorityQueueReceiver<RunnableVariant>>,
     timers: Arc<TimerQueue>,
     idle: Arc<IdleTracker>,
     main_thread_id: thread::ThreadId,
+
+    /// Each worker and timer thread holds it until the thread ends.
+    threads: Weak<()>,
 }
 
 /// Tracks how many background and timer runnables are queued or running so
@@ -78,6 +82,9 @@ struct TimerQueue {
 struct TimerQueueState {
     heap: BinaryHeap<TimerEntry>,
     next_seq: u64,
+
+    /// The dispatcher shut down. The timer thread ends.
+    stopped: bool,
 }
 
 struct TimerEntry {
@@ -120,21 +127,24 @@ impl Default for ThreadedDispatcher {
 impl ThreadedDispatcher {
     /// Creates a dispatcher whose main thread is the calling thread.
     ///
-    /// Worker and timer threads live for the lifetime of the process; the
-    /// dispatcher is expected to be created once and reused.
+    /// The worker and timer threads run until [`Self::shutdown`] or the drop
+    /// of the dispatcher.
     pub fn new() -> Self {
         let (background_sender, background_receiver) = PriorityQueueReceiver::new();
         let (main_sender, main_receiver) = PriorityQueueReceiver::new();
         let idle = Arc::new(IdleTracker::default());
+        let threads = Arc::new(());
 
         let thread_count =
             thread::available_parallelism().map_or(MIN_THREADS, |i| i.get().max(MIN_THREADS));
         for i in 0..thread_count {
             let mut receiver: PriorityQueueReceiver<RunnableVariant> = background_receiver.clone();
             let idle = idle.clone();
+            let thread = threads.clone();
             thread::Builder::new()
                 .name(format!("ThreadedDispatcherWorker-{i}"))
                 .spawn(move || {
+                    let _thread = thread;
                     while let Ok(runnable) = receiver.pop() {
                         let _decrement = idle.decrement_on_drop();
                         let location = runnable.metadata().location;
@@ -152,17 +162,20 @@ impl ThreadedDispatcher {
             state: Mutex::new(TimerQueueState {
                 heap: BinaryHeap::new(),
                 next_seq: 0,
+                stopped: false,
             }),
             condvar: Condvar::new(),
         });
         {
             let timers = timers.clone();
             let idle = idle.clone();
+            let thread = threads.clone();
             thread::Builder::new()
                 .name("ThreadedDispatcherTimer".to_owned())
                 .spawn(move || {
+                    let _thread = thread;
                     let mut state = timers.state.lock();
-                    loop {
+                    while !state.stopped {
                         let Some(entry) = state.heap.peek() else {
                             timers.condvar.wait(&mut state);
                             continue;
@@ -199,12 +212,44 @@ impl ThreadedDispatcher {
         }
 
         Self {
-            background_sender,
+            background_sender: RwLock::new(Some(background_sender)),
             main_sender,
             main_receiver: Mutex::new(main_receiver),
             timers,
             idle,
             main_thread_id: thread::current().id(),
+            threads: Arc::downgrade(&threads),
+        }
+    }
+
+    /// Ends the worker and timer threads. The workers run the background
+    /// tasks that wait in their queue first. The pending timers and the
+    /// background tasks and timers that come later are cancelled. The main
+    /// tasks still run.
+    pub fn shutdown(&self) {
+        let heap = {
+            let mut state = self.timers.state.lock();
+            state.stopped = true;
+            self.timers.condvar.notify_all();
+            std::mem::take(&mut state.heap)
+        };
+        // A runnable can run code when it drops, so it drops outside the lock.
+        drop(heap);
+        let sender = self.background_sender.write().take();
+        drop(sender);
+    }
+
+    /// Gives a function that waits until the threads end. It panics when
+    /// they live on.
+    #[cfg(test)]
+    pub(crate) fn end_of_threads(&self) -> impl FnOnce() + use<> {
+        let threads = self.threads.clone();
+        move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while threads.strong_count() > 0 {
+                assert!(Instant::now() < deadline, "the threads did not end");
+                thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
@@ -275,6 +320,14 @@ impl ThreadedDispatcher {
     #[cfg(test)]
     pub(crate) fn run_until<R>(&self, ready: impl FnMut() -> Option<R>) -> R {
         self.run_until_with_frames(ready, || false)
+    }
+
+    /// Waits until main-thread work is queued or the timeout passes.
+    pub fn wait_for_main_work(&self, timeout: Duration) {
+        let mut inflight = self.idle.inflight.lock();
+        if !self.main_queue_has_work() {
+            self.idle.condvar.wait_for(&mut inflight, timeout);
+        }
     }
 
     /// Runs at most one queued main-thread task, returning whether one ran.
@@ -388,9 +441,10 @@ impl ThreadedDispatcher {
         let inflight = *self.idle.inflight.lock();
         let timers = self.timers.state.lock().heap.len();
         let main_queue_has_work = self.main_queue_has_work();
+        let threads = self.threads.strong_count();
         format!(
             "ThreadedDispatcher {{ inflight: {inflight}, pending_timers: {timers}, \
-             main_queue_has_work: {main_queue_has_work} }}"
+             main_queue_has_work: {main_queue_has_work}, threads: {threads} }}"
         )
     }
 
@@ -435,14 +489,27 @@ impl ThreadedDispatcher {
     }
 }
 
+impl Drop for ThreadedDispatcher {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl PlatformDispatcher for ThreadedDispatcher {
     fn is_main_thread(&self) -> bool {
         thread::current().id() == self.main_thread_id
     }
 
     fn dispatch(&self, runnable: RunnableVariant, priority: Priority) {
+        let sender = self.background_sender.read();
+        let Some(sender) = sender.as_ref() else {
+            drop(sender);
+            // The dispatcher shut down. The drop cancels the task.
+            drop(runnable);
+            return;
+        };
         self.idle.increment();
-        self.background_sender
+        sender
             .send(priority, runnable)
             .unwrap_or_else(|_| panic!("threaded dispatcher workers are no longer running"));
     }
@@ -462,6 +529,12 @@ impl PlatformDispatcher for ThreadedDispatcher {
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
         let mut state = self.timers.state.lock();
+        if state.stopped {
+            drop(state);
+            // The dispatcher shut down. The drop cancels the timer.
+            drop(runnable);
+            return;
+        }
         let seq = state.next_seq;
         state.next_seq += 1;
         state.heap.push(TimerEntry {
@@ -740,5 +813,27 @@ mod tests {
 
         assert!(fired.load(Ordering::SeqCst));
         assert_eq!(dispatcher.cancel_pending_timers(), 0);
+    }
+
+    #[test]
+    fn the_threads_end_at_the_shutdown_and_at_the_drop() {
+        let dispatcher = Arc::new(ThreadedDispatcher::new());
+        let end_of_threads = dispatcher.end_of_threads();
+        let background = BackgroundExecutor::new(dispatcher.clone());
+        let timer = background.timer(Duration::from_secs(3600));
+        dispatcher.run_until_idle();
+        // The timer holds the dispatcher.
+        dispatcher.shutdown();
+        end_of_threads();
+        drop(timer);
+        // The tasks after the shutdown are cancelled.
+        background.spawn(async {}).detach();
+        background.timer(Duration::from_secs(3600)).detach();
+        assert_eq!(dispatcher.cancel_pending_timers(), 0);
+
+        let dispatcher = ThreadedDispatcher::new();
+        let end_of_threads = dispatcher.end_of_threads();
+        drop(dispatcher);
+        end_of_threads();
     }
 }
