@@ -379,13 +379,12 @@ impl LineLayout {
     ) -> SmallVec<[WrapBoundary; 1]> {
         let mut boundaries = SmallVec::new();
         let mut current_segment: Option<Range<usize>> = None;
-        let mut last_candidate_ix = None;
+        let mut last_candidate = None;
         let mut last_candidate_x = px(0.);
-        let mut last_boundary = WrapBoundary {
-            run_ix: 0,
-            glyph_ix: 0,
-        };
+        let mut last_boundary_position = (0, 0);
         let mut last_boundary_x = px(0.);
+        // The x where the content of the current row ends, so far.
+        let mut content_end = px(0.);
         // Shaping can combine characters across a line break opportunity, so we ignore those
         // break opportunities that would separate them.
         let WrapScratch {
@@ -407,23 +406,20 @@ impl LineLayout {
             .enumerate()
             .flat_map(move |(run_ix, run)| {
                 run.glyphs.iter().enumerate().map(move |(glyph_ix, glyph)| {
-                    (
-                        WrapBoundary { run_ix, glyph_ix },
-                        glyph.index,
-                        glyph.position.x,
-                    )
+                    ((run_ix, glyph_ix), glyph.index, glyph.position.x)
                 })
             })
             .dedup_by(|(_, previous_index, ..), (_, index, ..)| previous_index == index)
             .peekable();
 
-        while let Some((boundary, index, x)) = glyphs.next() {
-            let byte = text.as_bytes()[index];
-            if byte == b'\n' {
+        'glyphs: while let Some((position, index, x)) = glyphs.next() {
+            let (run_ix, glyph_ix) = position;
+            let ch = text[index..].chars().next().unwrap_or_default();
+            if ch == '\n' {
                 continue;
             }
 
-            if byte != b' '
+            if !hangs_at_row_end(ch)
                 && current_segment
                     .as_ref()
                     .is_none_or(|segment| !segment.contains(&index))
@@ -433,7 +429,11 @@ impl LineLayout {
                 // UAX #9 support.
                 let segment = break_indices.partition_point(|break_index| *break_index <= index);
                 if current_segment.is_some() {
-                    last_candidate_ix = Some(boundary);
+                    last_candidate = Some(WrapBoundary {
+                        run_ix,
+                        glyph_ix,
+                        content_end,
+                    });
                     last_candidate_x = x;
                 }
                 let start = segment
@@ -446,29 +446,79 @@ impl LineLayout {
             }
 
             let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
-            let width = next_x - last_boundary_x;
+            // The spaces at the end of a row hang past the edge, as in CSS.
+            // They take no part in the width or the alignment of the row.
+            let hangs = hangs_at_row_end(ch);
 
-            if width > wrap_width && boundary > last_boundary {
+            // A row that is still too wide after a break at the candidate
+            // breaks again before this glyph.
+            loop {
+                let width = next_x - last_boundary_x;
+                let overflows = !hangs && width > wrap_width && position > last_boundary_position;
+                if !overflows {
+                    break;
+                }
+
                 // When used line_clamp, we should limit the number of lines.
                 if let Some(max_lines) = max_lines
                     && boundaries.len() >= max_lines.saturating_sub(1)
                 {
-                    break;
+                    break 'glyphs;
                 }
 
-                if let Some(last_candidate_ix) = last_candidate_ix.take() {
-                    last_boundary = last_candidate_ix;
-                    last_boundary_x = last_candidate_x;
-                } else {
-                    last_boundary = boundary;
-                    last_boundary_x = x;
-                }
-                boundaries.push(last_boundary);
+                let boundary = match last_candidate.take() {
+                    Some(candidate) => {
+                        last_boundary_x = last_candidate_x;
+                        candidate
+                    }
+                    None => {
+                        last_boundary_x = x;
+                        WrapBoundary {
+                            run_ix,
+                            glyph_ix,
+                            content_end,
+                        }
+                    }
+                };
+                last_boundary_position = (boundary.run_ix, boundary.glyph_ix);
+                boundaries.push(boundary);
+            }
+
+            if !hangs {
+                content_end = next_x;
             }
         }
 
         boundaries
     }
+
+    /// The x where the content of the line ends. The spaces at its end hang past it.
+    fn content_end(&self, text: &str) -> Pixels {
+        let mut content_end = self.width;
+        for glyph in self
+            .runs
+            .iter()
+            .rev()
+            .flat_map(|run| run.glyphs.iter().rev())
+        {
+            let ch = text[glyph.index..].chars().next().unwrap_or_default();
+            if ch != '\n' && !hangs_at_row_end(ch) {
+                break;
+            }
+            content_end = glyph.position.x;
+        }
+        content_end
+    }
+}
+
+/// Whether `ch` hangs past the edge at the end of a row, as in CSS: a space separator
+/// other than the no-break space U+00A0.
+/// <https://www.w3.org/TR/css-text-3/#white-space-phase-2>
+fn hangs_at_row_end(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
 }
 
 /// A line of text that has been wrapped to fit a given width
@@ -479,6 +529,10 @@ pub struct WrappedLineLayout {
 
     /// The boundaries at which the line was wrapped
     pub wrap_boundaries: SmallVec<[WrapBoundary; 1]>,
+
+    /// The x where the content of the last row ends. The spaces at the end of the row hang
+    /// past it, as in CSS, and take no part in the alignment of the row.
+    pub content_end: Pixels,
 
     /// The width of the line, if it was wrapped
     pub wrap_width: Option<Pixels>,
@@ -491,6 +545,9 @@ pub struct WrapBoundary {
     pub run_ix: usize,
     /// The index of the glyph just before the line was wrapped
     pub glyph_ix: usize,
+    /// The x where the content of the row before the boundary ends. The spaces at the end
+    /// of the row hang past it, as in CSS, and take no part in the alignment of the row.
+    pub content_end: Pixels,
 }
 
 impl WrappedLineLayout {
@@ -847,6 +904,10 @@ impl LineLayoutCache {
                 SmallVec::new()
             };
             let layout = Arc::new(WrappedLineLayout {
+                content_end: match wrap_width {
+                    Some(_) => unwrapped_layout.content_end(text.as_ref()),
+                    None => unwrapped_layout.width,
+                },
                 unwrapped_layout,
                 wrap_boundaries,
                 wrap_width,
@@ -1205,7 +1266,8 @@ mod tests {
                 .as_slice(),
             &[WrapBoundary {
                 run_ix: 0,
-                glyph_ix: 2
+                glyph_ix: 2,
+                content_end: px(10.),
             }],
         );
 
@@ -1221,9 +1283,15 @@ mod tests {
 
     #[test]
     fn test_wrap_right_to_left_text() {
+        // Each boundary, with the end of the content before it. The space before a
+        // boundary hangs past the content.
         for (text, indices, expected_boundaries) in [
-            ("אבג דהו", vec![11, 9, 7, 6, 4, 2, 0], vec![4]),
-            ("a אבג b", vec![0, 1, 6, 4, 2, 8, 9], vec![2, 6]),
+            ("אבג דהו", vec![11, 9, 7, 6, 4, 2, 0], vec![(4, 30.)]),
+            (
+                "a אבג b",
+                vec![0, 1, 6, 4, 2, 8, 9],
+                vec![(2, 10.), (6, 50.)],
+            ),
         ] {
             let mut layout = make_layout(
                 indices
@@ -1238,9 +1306,10 @@ mod tests {
                 layout.compute_wrap_boundaries(text, px(40.), None, &mut WrapScratch::default()),
                 expected_boundaries
                     .into_iter()
-                    .map(|glyph_ix| WrapBoundary {
+                    .map(|(glyph_ix, content_end)| WrapBoundary {
                         run_ix: 0,
-                        glyph_ix
+                        glyph_ix,
+                        content_end: px(content_end),
                     })
                     .collect::<SmallVec<[WrapBoundary; 1]>>(),
                 "{text:?}",
@@ -1265,7 +1334,8 @@ mod tests {
                 .as_slice(),
             &[WrapBoundary {
                 run_ix: 0,
-                glyph_ix: 2
+                glyph_ix: 2,
+                content_end: px(10.),
             }],
         );
     }
@@ -1384,5 +1454,126 @@ mod tests {
 
         let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
         assert!(clamped.wrap_boundaries.is_empty());
+    }
+
+    /// Lays out `text` with fixed advances: 4 for a space, 3 for `i`, 12 for
+    /// `m` and 8 for other characters.
+    fn layout_with_advances(text: &str) -> LineLayout {
+        let mut x = 0.;
+        let mut glyphs = Vec::new();
+        for (index, ch) in text.char_indices() {
+            glyphs.push(glyph_at(x, index));
+            x += match ch {
+                ' ' => 4.,
+                '\u{3000}' => 12.,
+                'i' => 3.,
+                'm' => 12.,
+                _ => 8.,
+            };
+        }
+        LineLayout {
+            width: px(x),
+            len: text.len(),
+            ..make_layout(glyphs)
+        }
+    }
+
+    /// The rows of `text` wrapped at `wrap_width`.
+    fn rows(text: &str, wrap_width: Pixels) -> Vec<&str> {
+        let layout = layout_with_advances(text);
+        let glyphs = &layout.runs[0].glyphs;
+        let mut starts = vec![0];
+        starts.extend(
+            layout
+                .compute_wrap_boundaries(text, wrap_width, None, &mut WrapScratch::default())
+                .iter()
+                .map(|boundary| glyphs[boundary.glyph_ix].index),
+        );
+        let mut ends = starts[1..].to_vec();
+        ends.push(text.len());
+        starts
+            .iter()
+            .zip(ends)
+            .map(|(&start, end)| &text[start..end])
+            .collect()
+    }
+
+    #[test]
+    fn test_no_row_is_wider_than_a_wrap_width_of_at_least_the_widest_glyph() {
+        for text in [
+            "aaa bbb cc",
+            "the quick brown fox jumps over the lazy dog",
+            "mmm iii mmm iii",
+            "i mmmm",
+            "ii i m mmmm",
+            "minimum maximum i i i",
+            "  leading spaces",
+            "trailing spaces   ",
+            "two  spaces",
+            "path/to/some/file_name.mart",
+            "Hello world你好世界",
+            "你好\u{3000}世界\u{3000}\u{3000}",
+            "no\u{a0}break\u{202f}spaces",
+        ] {
+            let widest_glyph = text
+                .chars()
+                .map(|ch| layout_with_advances(&ch.to_string()).width)
+                .fold(px(0.), Pixels::max);
+            let layout = layout_with_advances(text);
+            for extra in [0., 1., 5., 13., 30.] {
+                let wrap_width = widest_glyph + px(extra);
+                let wrap = |max_lines| {
+                    let mut scratch = WrapScratch::default();
+                    layout.compute_wrap_boundaries(text, wrap_width, max_lines, &mut scratch)
+                };
+                let all = wrap(None);
+                for max_lines in 1..=3 {
+                    let clamped = wrap(Some(max_lines));
+                    assert_eq!(
+                        clamped[..],
+                        all[..all.len().min(max_lines - 1)],
+                        "{text:?} wrapped at {wrap_width:?} in {max_lines} lines"
+                    );
+                }
+                for row in rows(text, wrap_width) {
+                    // The spaces at the end of a row hang past the edge.
+                    let width = layout_with_advances(row.trim_end_matches(hangs_at_row_end)).width;
+                    assert!(
+                        width <= wrap_width,
+                        "{text:?} wrapped at {wrap_width:?} got a row {row:?} {width:?} wide"
+                    );
+                }
+                // The content of each wrapped row ends before its hanging spaces.
+                let mut row_start = px(0.);
+                for (row, boundary) in rows(text, wrap_width).iter().zip(&all) {
+                    let width = layout_with_advances(row.trim_end_matches(hangs_at_row_end)).width;
+                    assert_eq!(
+                        boundary.content_end - row_start,
+                        width,
+                        "{text:?} wrapped at {wrap_width:?} in the row {row:?}"
+                    );
+                    row_start = layout.runs[0].glyphs[boundary.glyph_ix].position.x;
+                }
+                let last_row = rows(text, wrap_width).pop().unwrap_or_default();
+                let width = layout_with_advances(last_row.trim_end_matches(hangs_at_row_end)).width;
+                assert_eq!(
+                    layout.content_end(text) - row_start,
+                    width,
+                    "{text:?} wrapped at {wrap_width:?} in the last row {last_row:?}"
+                );
+            }
+        }
+        assert_eq!(rows("aaa bbb", px(24.)), ["aaa ", "bbb"]);
+        assert_eq!(rows("aaa  bbb", px(24.)), ["aaa  ", "bbb"]);
+        assert_eq!(rows("aaa\u{3000}bbb", px(24.)), ["aaa\u{3000}", "bbb"]);
+        // The space separators hang at the end of a row, except the no-break space.
+        for (text, content_end) in [
+            ("aa \u{3000}", 16.),
+            ("aa\u{2007}\u{202f}", 16.),
+            ("aa\u{a0}", 24.),
+        ] {
+            let layout = layout_with_advances(text);
+            assert_eq!(layout.content_end(text), px(content_end), "{text:?}");
+        }
     }
 }
