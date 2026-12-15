@@ -833,15 +833,43 @@ impl WindowTextSystem {
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
+        let options = ShapeOptions {
+            wrap_width,
+            max_lines: line_clamp,
+            break_points: None,
+        };
+        self.shape_text_with_options(text, font_size, runs, options)
+    }
+
+    /// Shapes the text as [`Self::shape_text`] does, with the given options.
+    pub(crate) fn shape_text_with_options(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        options: ShapeOptions<'_>,
+    ) -> Result<SmallVec<[WrappedLine; 1]>> {
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
         let mut font_runs = self.font_runs_buffer.take();
 
         let mut lines = SmallVec::new();
-        let max_wrap_lines = line_clamp;
         let mut wrapped_lines = 0;
+        let mut line_break_points = Vec::new();
 
-        let mut process_line = |line_text: SharedString, line_start, line_end| {
+        let mut process_line = |line_text: SharedString, line_start: usize, line_end: usize| {
             font_runs.clear();
+            line_break_points.clear();
+            if let Some(points) = options.break_points {
+                line_break_points.extend(
+                    points
+                        .iter()
+                        .filter(|point| (line_start + 1..line_end).contains(&point.index))
+                        .map(|point| BreakPoint {
+                            index: point.index - line_start,
+                            rank: point.rank,
+                        }),
+                );
+            }
 
             let mut decoration_runs = <Vec<DecorationRun>>::new();
             let mut run_start = line_start;
@@ -897,8 +925,13 @@ impl WindowTextSystem {
                 &line_text,
                 font_size,
                 &font_runs,
-                wrap_width,
-                max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
+                ShapeOptions {
+                    max_lines: options
+                        .max_lines
+                        .map(|max| max.saturating_sub(wrapped_lines)),
+                    break_points: options.break_points.map(|_| line_break_points.as_slice()),
+                    ..options
+                },
             );
             wrapped_lines += layout.wrap_boundaries.len();
 
@@ -924,24 +957,10 @@ impl WindowTextSystem {
             && let Some(second_line) = split_lines.next()
         {
             let mut line_start = 0;
-            process_line(
-                SharedString::new(first_line),
-                line_start,
-                line_start + first_line.len(),
-            );
-            line_start += first_line.len() + '\n'.len_utf8();
-            process_line(
-                SharedString::new(second_line),
-                line_start,
-                line_start + second_line.len(),
-            );
-            for line_text in split_lines {
-                line_start += line_text.len() + '\n'.len_utf8();
-                process_line(
-                    SharedString::new(line_text),
-                    line_start,
-                    line_start + line_text.len(),
-                );
+            for line_text in [first_line, second_line].into_iter().chain(split_lines) {
+                let line_end = line_start + line_text.len();
+                process_line(SharedString::new(line_text), line_start, line_end);
+                line_start = line_end + '\n'.len_utf8();
             }
         } else {
             let end = text.len();

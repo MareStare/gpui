@@ -1,9 +1,9 @@
 use crate::{
-    ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
-    WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    ActiveTooltip, AnyView, App, Bounds, BreakPoint, DispatchPhase, Element, ElementId,
+    GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement,
+    LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapeOptions,
+    SharedString, Size, TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace,
+    Window, WrappedLine, WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -263,7 +263,7 @@ impl Element for &'static str {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let state = TextLayout::default();
-        let layout_id = state.layout(SharedString::new_static(self), None, window, cx);
+        let layout_id = state.layout(SharedString::new_static(self), None, None, window, cx);
         (layout_id, state)
     }
 
@@ -329,7 +329,7 @@ impl Element for SharedString {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let state = TextLayout::default();
-        let layout_id = state.layout(self.clone(), None, window, cx);
+        let layout_id = state.layout(self.clone(), None, None, window, cx);
         (layout_id, state)
     }
 
@@ -369,6 +369,7 @@ pub struct StyledText {
     runs: Option<Vec<TextRun>>,
     delayed_highlights: Option<Vec<(Range<usize>, HighlightStyle)>>,
     delayed_font_family_overrides: Option<Vec<(Range<usize>, SharedString)>>,
+    break_points: Option<Arc<[BreakPoint]>>,
     layout: TextLayout,
 }
 
@@ -380,6 +381,7 @@ impl StyledText {
             runs: None,
             delayed_highlights: None,
             delayed_font_family_overrides: None,
+            break_points: None,
             layout: TextLayout::default(),
         }
     }
@@ -513,6 +515,30 @@ impl StyledText {
         self.runs = Some(runs);
         self
     }
+
+    /// Wraps the text only at the given break points, in place of the Unicode line break
+    /// rules. A row wraps at the last point that fits of the lowest rank that it has. The
+    /// points are sorted by their offsets, with no offset twice, and lie on char boundaries.
+    /// A part of the text with no break point that is wider than the line wraps at any
+    /// character. A cut of the text by its text overflow keeps the break points before the
+    /// cut.
+    pub fn with_break_points(mut self, break_points: impl Into<Arc<[BreakPoint]>>) -> Self {
+        let break_points = break_points.into();
+        debug_assert!(
+            break_points
+                .array_windows()
+                .all(|[point, next]| point.index < next.index),
+            "unsorted break points"
+        );
+        debug_assert!(
+            break_points
+                .iter()
+                .all(|point| self.text.is_char_boundary(point.index)),
+            "a break point is not on a char boundary"
+        );
+        self.break_points = Some(break_points);
+        self
+    }
 }
 
 impl Element for StyledText {
@@ -547,7 +573,13 @@ impl Element for StyledText {
             Self::apply_font_family_overrides(runs, overrides);
         }
 
-        let layout_id = self.layout.layout(self.text.clone(), runs, window, cx);
+        let layout_id = self.layout.layout(
+            self.text.clone(),
+            runs,
+            self.break_points.clone(),
+            window,
+            cx,
+        );
         (layout_id, ())
     }
 
@@ -603,6 +635,7 @@ struct TextLayoutInner {
 pub(crate) struct TextMeasure {
     text: SharedString,
     runs: Vec<TextRun>,
+    break_points: Option<Arc<[BreakPoint]>>,
     text_style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
@@ -621,6 +654,7 @@ impl TextMeasure {
             || self.scale_factor != previous.scale_factor
             || self.font_generation != previous.font_generation
             || self.runs != previous.runs
+            || self.break_points != previous.break_points
             || self.text_style != previous.text_style
         {
             return false;
@@ -663,6 +697,7 @@ impl TextMeasure {
         let Self {
             text,
             runs,
+            break_points,
             text_style,
             font_size,
             line_height,
@@ -707,21 +742,47 @@ impl TextMeasure {
             return size;
         }
 
-        let (text, runs) = if let Some(truncate_width) = truncate_width {
+        let (shown, runs) = if let Some(truncate_width) = truncate_width {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
             if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
             {
-                line_wrapper.truncate_wrapped_line(
-                    text.clone(),
-                    wrap_width,
-                    max_lines,
-                    &truncation_affix,
-                    &runs,
-                    truncate_from,
-                )
+                if truncate_from == TruncateFrom::End {
+                    // The cut follows the rows of the wrap that shapes the shown text.
+                    let lines = window
+                        .text_system()
+                        .shape_text_with_options(
+                            text.clone(),
+                            font_size,
+                            &runs,
+                            ShapeOptions {
+                                wrap_width: Some(wrap_width),
+                                break_points: break_points.as_deref(),
+                                ..ShapeOptions::default()
+                            },
+                        )
+                        .log_err()
+                        .unwrap_or_default();
+                    line_wrapper.truncate_wrapped_rows(
+                        text.clone(),
+                        &lines,
+                        wrap_width,
+                        max_lines,
+                        &truncation_affix,
+                        &runs,
+                    )
+                } else {
+                    line_wrapper.truncate_wrapped_line(
+                        text.clone(),
+                        wrap_width,
+                        max_lines,
+                        &truncation_affix,
+                        &runs,
+                        truncate_from,
+                    )
+                }
             } else if let Some(unclipped) = window
                 .text_system()
                 .shape_text(text.clone(), font_size, &runs, None, None)
@@ -749,17 +810,28 @@ impl TextMeasure {
         } else {
             (text.clone(), Cow::Borrowed(runs.as_slice()))
         };
-        let len = text.len();
+        // A cut keeps the break points in the start that the shown text shares with the
+        // text.
+        let break_points = break_points.as_deref().map(|points| {
+            let shared_len = std::iter::zip(shown.bytes(), text.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            &points[..points.partition_point(|point| point.index <= shared_len)]
+        });
+        let len = shown.len();
 
         // Text that fails to shape is measured as empty.
         let (lines, len) = window
             .text_system()
-            .shape_text(
-                text,
+            .shape_text_with_options(
+                shown,
                 font_size,
                 &runs,
-                wrap_width,            // Wrap if we know the width.
-                text_style.line_clamp, // Limit the number of lines if line_clamp is set.
+                ShapeOptions {
+                    wrap_width,
+                    max_lines: text_style.line_clamp,
+                    break_points,
+                },
             )
             .log_err()
             .map(|lines| (lines, len))
@@ -813,12 +885,13 @@ impl TextLayout {
         &self,
         text: SharedString,
         runs: Option<Vec<TextRun>>,
+        break_points: Option<Arc<[BreakPoint]>>,
         window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
         window.request_keyed_measure(
             &crate::Style::default(),
-            self.measurement(text, runs, window),
+            self.measurement(text, runs, break_points, window),
             TextMeasure::reuse_measurement,
             TextMeasure::measure,
         )
@@ -828,6 +901,7 @@ impl TextLayout {
         &self,
         text: SharedString,
         runs: Option<Vec<TextRun>>,
+        break_points: Option<Arc<[BreakPoint]>>,
         window: &Window,
     ) -> TextMeasure {
         let text_style = window.text_style();
@@ -846,6 +920,7 @@ impl TextLayout {
         TextMeasure {
             text,
             runs,
+            break_points,
             text_style,
             font_size,
             line_height,
@@ -1407,12 +1482,12 @@ mod tests {
             let fresh_size =
                 |space: Size<crate::AvailableSpace>, window: &mut Window, cx: &mut App| {
                     TextLayout::default()
-                        .measurement(text.clone(), None, window)
+                        .measurement(text.clone(), None, None, window)
                         .measure(Size::default(), space, false, window, cx)
                 };
 
             let layout = TextLayout::default();
-            let mut measure = layout.measurement(text.clone(), None, window);
+            let mut measure = layout.measurement(text.clone(), None, None, window);
             let narrow_size = measure.measure(Size::default(), narrow, true, window, cx);
             // An unconstrained probe measures the unwrapped text, rather than answering
             // with the size of whatever was measured before it.
@@ -1433,7 +1508,7 @@ mod tests {
             // A measure with the same inputs takes over the lines, and measures the same
             // as one measuring from scratch.
             let next_layout = TextLayout::default();
-            let mut next = next_layout.measurement(text.clone(), None, window);
+            let mut next = next_layout.measurement(text.clone(), None, None, window);
             assert!(next.reuse_measurement(&mut measure));
             assert_eq!(painted_height(&next_layout), Some(wide_size.height));
             for space in [narrow, wide, unconstrained] {
@@ -1443,9 +1518,52 @@ mod tests {
                 );
             }
 
-            let mut changed = TextLayout::default().measurement("Other text".into(), None, window);
+            let mut changed =
+                TextLayout::default().measurement("Other text".into(), None, None, window);
             assert!(!changed.reuse_measurement(&mut next));
         });
+    }
+
+    #[crate::test]
+    fn a_clamped_text_ends_its_last_row_with_the_ellipsis(cx: &mut crate::TestAppContext) {
+        use crate::{Context, ParentElement as _, Render, Styled as _, div, px};
+
+        struct Label {
+            text: &'static str,
+            break_points: Vec<BreakPoint>,
+            layout: Rc<RefCell<Option<TextLayout>>>,
+        }
+        impl Render for Label {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let text = StyledText::new(self.text).with_break_points(self.break_points.clone());
+                self.layout.replace(Some(text.layout().clone()));
+                // Each glyph is 6 px wide, so a row holds four glyphs.
+                div()
+                    .w(px(24.))
+                    .text_size(px(10.))
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .child(text)
+            }
+        }
+
+        let point = |index, rank| BreakPoint { index, rank };
+        for (text, break_points, rows) in [
+            // The text wraps at its points of rank 0, then of rank 1, in three rows.
+            ("abcdefgh", vec![point(2, 0), point(5, 1)], "ab\ncde…"),
+            ("ab\ncd\nef", vec![], "ab\ncd…"),
+            ("abcdef", vec![point(2, 0)], "ab\ncdef"),
+        ] {
+            let layout = Rc::default();
+            let (_, cx) = cx.add_window_view(|_, _| Label {
+                text,
+                break_points,
+                layout: Rc::clone(&layout),
+            });
+            cx.run_until_parked();
+            let layout = layout.borrow().clone().expect("the label rendered");
+            assert_eq!(layout.wrapped_text(), rows, "{text:?}");
+        }
     }
 
     #[test]

@@ -370,17 +370,22 @@ impl LineLayout {
         (left, right)
     }
 
+    /// Wraps the line at the wrap width of `options`, or not at all with none. It wraps at
+    /// the break points of `options`, or at the Unicode line break opportunities, all of
+    /// rank 0, with none. A row wraps at the last point that fits of the lowest rank that it
+    /// has. A row with no point that is wider than the line wraps at any glyph.
     fn compute_wrap_boundaries(
         &self,
         text: &str,
-        wrap_width: Pixels,
-        max_lines: Option<usize>,
+        options: ShapeOptions<'_>,
         scratch: &mut WrapScratch,
     ) -> SmallVec<[WrapBoundary; 1]> {
         let mut boundaries = SmallVec::new();
-        let mut current_segment: Option<Range<usize>> = None;
-        let mut last_candidate = None;
-        let mut last_candidate_x = px(0.);
+        let Some(wrap_width) = options.wrap_width else {
+            return boundaries;
+        };
+        // The number of the segment of the last glyph, and its byte range.
+        let mut current_segment: Option<(usize, Range<usize>)> = None;
         let mut last_boundary_position = (0, 0);
         let mut last_boundary_x = px(0.);
         // The x where the content of the current row ends, so far.
@@ -389,17 +394,30 @@ impl LineLayout {
         // break opportunities that would separate them.
         let WrapScratch {
             glyph_indices,
-            break_indices,
+            break_points,
+            candidates,
         } = scratch;
+        candidates.clear();
         glyph_indices.clear();
         glyph_indices.extend(
             self.runs
                 .iter()
                 .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)),
         );
-        break_indices.clear();
-        break_indices
-            .extend(LineWrapper::break_indices(text).filter(|index| glyph_indices.contains(index)));
+        break_points.clear();
+        match options.break_points {
+            Some(points) => break_points.extend(
+                points
+                    .iter()
+                    .copied()
+                    .filter(|point| glyph_indices.contains(&point.index)),
+            ),
+            None => break_points.extend(
+                LineWrapper::break_indices(text)
+                    .filter(|index| glyph_indices.contains(index))
+                    .map(|index| BreakPoint { index, rank: 0 }),
+            ),
+        }
         let mut glyphs = self
             .runs
             .iter()
@@ -422,27 +440,38 @@ impl LineLayout {
             if !hangs_at_row_end(ch)
                 && current_segment
                     .as_ref()
-                    .is_none_or(|segment| !segment.contains(&index))
+                    .is_none_or(|(_, range)| !range.contains(&index))
             {
                 // Detect transitions between line-break segments rather than matching glyph
                 // indices directly, to accommodate RTL text. Workaround for the lack of complete
                 // UAX #9 support.
-                let segment = break_indices.partition_point(|break_index| *break_index <= index);
-                if current_segment.is_some() {
-                    last_candidate = Some(WrapBoundary {
-                        run_ix,
-                        glyph_ix,
-                        content_end,
-                    });
-                    last_candidate_x = x;
-                }
+                let segment = break_points.partition_point(|point| point.index <= index);
                 let start = segment
                     .checked_sub(1)
-                    .and_then(|previous| break_indices.get(previous))
-                    .copied()
-                    .unwrap_or(0);
-                let end = break_indices.get(segment).copied().unwrap_or(text.len());
-                current_segment = Some(start..end);
+                    .and_then(|previous| break_points.get(previous));
+                if let Some((previous, _)) = current_segment {
+                    // The points between the two segments, in either direction for RTL text.
+                    // Spaces start no segment, so a step can cross several points.
+                    let crossed = &break_points[previous.min(segment)..previous.max(segment)];
+                    let candidate = WrapCandidate {
+                        rank: crossed.iter().map(|point| point.rank).min().unwrap_or(0),
+                        boundary: WrapBoundary {
+                            run_ix,
+                            glyph_ix,
+                            content_end,
+                        },
+                        x,
+                    };
+                    // A later candidate of a rank replaces the earlier one.
+                    match candidates.iter_mut().find(|c| c.rank == candidate.rank) {
+                        Some(earlier) => *earlier = candidate,
+                        None => candidates.push(candidate),
+                    }
+                }
+                let end = break_points
+                    .get(segment)
+                    .map_or(text.len(), |point| point.index);
+                current_segment = Some((segment, start.map_or(0, |point| point.index)..end));
             }
 
             let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
@@ -460,27 +489,28 @@ impl LineLayout {
                 }
 
                 // When used line_clamp, we should limit the number of lines.
-                if let Some(max_lines) = max_lines
+                if let Some(max_lines) = options.max_lines
                     && boundaries.len() >= max_lines.saturating_sub(1)
                 {
                     break 'glyphs;
                 }
 
-                let boundary = match last_candidate.take() {
-                    Some(candidate) => {
-                        last_boundary_x = last_candidate_x;
-                        candidate
-                    }
-                    None => {
-                        last_boundary_x = x;
+                let best = candidates.iter().min_by_key(|candidate| candidate.rank);
+                let (boundary, boundary_x) = best.map_or(
+                    (
                         WrapBoundary {
                             run_ix,
                             glyph_ix,
                             content_end,
-                        }
-                    }
-                };
-                last_boundary_position = (boundary.run_ix, boundary.glyph_ix);
+                        },
+                        x,
+                    ),
+                    |candidate| (candidate.boundary, candidate.x),
+                );
+                last_boundary_position = boundary.position();
+                last_boundary_x = boundary_x;
+                candidates
+                    .retain(|candidate| candidate.boundary.position() > last_boundary_position);
                 boundaries.push(boundary);
             }
 
@@ -521,6 +551,29 @@ fn hangs_at_row_end(ch: char) -> bool {
     )
 }
 
+/// A byte offset at which a line may wrap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BreakPoint {
+    /// The byte offset in the text. The line wraps before the character at it.
+    pub index: usize,
+
+    /// The preference of the point, with 0 as the most preferred. A row wraps at a point
+    /// of a rank only when no point of a lower rank fits on it.
+    pub rank: u8,
+}
+
+/// How a text is shaped into lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct ShapeOptions<'a> {
+    /// The width that the lines wrap at. With none, they do not wrap.
+    pub wrap_width: Option<Pixels>,
+    /// The number of lines that the wrap stops at.
+    pub max_lines: Option<usize>,
+    /// The only points that the lines wrap at, in place of the Unicode line break
+    /// opportunities.
+    pub break_points: Option<&'a [BreakPoint]>,
+}
+
 /// A line of text that has been wrapped to fit a given width
 #[derive(Default, Debug)]
 pub struct WrappedLineLayout {
@@ -548,6 +601,12 @@ pub struct WrapBoundary {
     /// The x where the content of the row before the boundary ends. The spaces at the end
     /// of the row hang past it, as in CSS, and take no part in the alignment of the row.
     pub content_end: Pixels,
+}
+
+impl WrapBoundary {
+    fn position(&self) -> (usize, usize) {
+        (self.run_ix, self.glyph_ix)
+    }
 }
 
 impl WrappedLineLayout {
@@ -736,7 +795,18 @@ pub(crate) struct LineLayoutCache {
 #[derive(Default)]
 struct WrapScratch {
     glyph_indices: FxHashSet<usize>,
-    break_indices: Vec<usize>,
+    /// The break points of the line that lie at the start of a glyph.
+    break_points: Vec<BreakPoint>,
+
+    /// The last place of each rank at which the current row may wrap.
+    candidates: Vec<WrapCandidate>,
+}
+
+/// A place at which a row may wrap: before the glyph that starts a part.
+struct WrapCandidate {
+    rank: u8,
+    boundary: WrapBoundary,
+    x: Pixels,
 }
 
 #[derive(Default)]
@@ -857,8 +927,7 @@ impl LineLayoutCache {
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
-        wrap_width: Option<Pixels>,
-        max_lines: Option<usize>,
+        options: ShapeOptions<'_>,
     ) -> Arc<WrappedLineLayout>
     where
         Text: AsRef<str>,
@@ -869,8 +938,7 @@ impl LineLayoutCache {
             text: text.as_ref(),
             font_size,
             runs,
-            wrap_width,
-            max_lines,
+            options,
             force_width: None,
         } as &dyn AsCacheKeyRef;
 
@@ -893,32 +961,28 @@ impl LineLayoutCache {
             drop(state);
             let text = SharedString::from(text);
             let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
-            let wrap_boundaries = if let Some(wrap_width) = wrap_width {
-                unwrapped_layout.compute_wrap_boundaries(
-                    text.as_ref(),
-                    wrap_width,
-                    max_lines,
-                    &mut self.wrap_scratch.borrow_mut(),
-                )
-            } else {
-                SmallVec::new()
-            };
+            let wrap_boundaries = unwrapped_layout.compute_wrap_boundaries(
+                text.as_ref(),
+                options,
+                &mut self.wrap_scratch.borrow_mut(),
+            );
             let layout = Arc::new(WrappedLineLayout {
-                content_end: match wrap_width {
+                content_end: match options.wrap_width {
                     Some(_) => unwrapped_layout.content_end(text.as_ref()),
                     None => unwrapped_layout.width,
                 },
                 unwrapped_layout,
                 wrap_boundaries,
-                wrap_width,
+                wrap_width: options.wrap_width,
             });
             let key = Arc::new(CacheKey {
                 text,
                 font_size,
                 runs: SmallVec::from(runs),
-                wrap_width,
-                max_lines,
+                wrap_width: options.wrap_width,
+                max_lines: options.max_lines,
                 force_width: None,
+                break_points: options.break_points.map(Box::from),
             });
 
             let mut state = self.state.borrow_mut();
@@ -948,8 +1012,7 @@ impl LineLayoutCache {
             text: text.as_ref(),
             font_size,
             runs,
-            wrap_width: None,
-            max_lines: None,
+            options: ShapeOptions::default(),
             force_width,
         } as &dyn AsCacheKeyRef;
 
@@ -985,6 +1048,7 @@ impl LineLayoutCache {
                 wrap_width: None,
                 max_lines: None,
                 force_width,
+                break_points: None,
             });
             let layout = Arc::new(layout);
             current_frame.lines.insert(key.clone(), layout.clone());
@@ -1061,6 +1125,7 @@ struct CacheKey {
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
+    break_points: Option<Box<[BreakPoint]>>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
@@ -1068,8 +1133,7 @@ struct CacheKeyRef<'a> {
     text: &'a str,
     font_size: Pixels,
     runs: &'a [FontRun],
-    wrap_width: Option<Pixels>,
-    max_lines: Option<usize>,
+    options: ShapeOptions<'a>,
     force_width: Option<Pixels>,
 }
 
@@ -1093,8 +1157,11 @@ impl AsCacheKeyRef for CacheKey {
             text: &self.text,
             font_size: self.font_size,
             runs: self.runs.as_slice(),
-            wrap_width: self.wrap_width,
-            max_lines: self.max_lines,
+            options: ShapeOptions {
+                wrap_width: self.wrap_width,
+                max_lines: self.max_lines,
+                break_points: self.break_points.as_deref(),
+            },
             force_width: self.force_width,
         }
     }
@@ -1127,7 +1194,17 @@ impl AsCacheKeyRef for CacheKeyRef<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, font};
+    use crate::{
+        GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, WrappedLine, font,
+    };
+
+    /// The options that wrap at `wrap_width`.
+    fn wrap_at(wrap_width: Pixels) -> ShapeOptions<'static> {
+        ShapeOptions {
+            wrap_width: Some(wrap_width),
+            ..ShapeOptions::default()
+        }
+    }
 
     #[test]
     fn shape_line_shares_its_text_with_the_layout_cache() {
@@ -1172,6 +1249,80 @@ mod tests {
 
         assert!(Arc::ptr_eq(&shape("held"), &held));
         assert!(dropped.upgrade().is_none());
+    }
+
+    /// The glyph indices at which each line of `text` wraps at `break_points`. Each glyph
+    /// is 6 px wide, so a row of 24 px holds four glyphs.
+    fn wraps(text: &'static str, break_points: &[BreakPoint]) -> Vec<Vec<usize>> {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let runs = [TextRun {
+            len: text.len(),
+            font: font(".ZedMono"),
+            ..Default::default()
+        }];
+        let lines = text_system
+            .shape_text_with_options(
+                SharedString::from(text),
+                px(10.),
+                &runs,
+                ShapeOptions {
+                    break_points: Some(break_points),
+                    ..wrap_at(px(24.))
+                },
+            )
+            .unwrap();
+        lines
+            .iter()
+            .map(|line: &WrappedLine| {
+                line.layout
+                    .wrap_boundaries()
+                    .iter()
+                    .map(|boundary| boundary.glyph_ix)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn points(rank: u8, indices: &[usize]) -> impl Iterator<Item = BreakPoint> + '_ {
+        indices.iter().map(move |index| BreakPoint {
+            index: *index,
+            rank,
+        })
+    }
+
+    #[test]
+    fn text_wraps_only_at_its_break_points() {
+        let break_points = points(0, &[3, 14, 19]).collect::<Vec<_>>();
+        assert_eq!(
+            wraps("ab/cd efgh\nxy/zw\np/qrst", &break_points),
+            [
+                // The space is no break point, so `cd efgh` wraps at a glyph.
+                vec![3, 7],
+                // A break point of the second line counts from the start of the line.
+                vec![3],
+                // A line after a shorter line counts from its own start too.
+                vec![2],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_row_wraps_at_the_point_of_the_lowest_rank() {
+        let break_points = points(0, &[2]).chain(points(1, &[5])).collect::<Vec<_>>();
+        // `p/` takes a row, as its point outranks the later one. `qr stuvw` is too wide, so
+        // it wraps at its point of rank 1, and `stuvw` at a glyph.
+        assert_eq!(wraps("p/qr stuvw", &break_points), [vec![2, 5, 9]]);
+    }
+
+    #[test]
+    fn a_row_wraps_at_the_lowest_rank_of_the_points_before_a_glyph() {
+        // The point of rank 0 at the space and the point of rank 1 after it both lie before
+        // `a`, so the row wraps before `a` at rank 0, past the earlier point after `p/`.
+        let break_points = points(0, &[2, 4])
+            .chain(points(1, &[5]))
+            .collect::<Vec<_>>();
+        assert_eq!(wraps("p/q/ abcd", &break_points), [vec![5]]);
     }
 
     fn glyph_at(x: f32, index: usize) -> ShapedGlyph {
@@ -1262,7 +1413,7 @@ mod tests {
         layout.len = "你好".len();
         assert_eq!(
             layout
-                .compute_wrap_boundaries("你好", px(15.), None, &mut WrapScratch::default())
+                .compute_wrap_boundaries("你好", wrap_at(px(15.)), &mut WrapScratch::default())
                 .as_slice(),
             &[WrapBoundary {
                 run_ix: 0,
@@ -1276,7 +1427,7 @@ mod tests {
         layout.len = 1;
         assert!(
             layout
-                .compute_wrap_boundaries("a", px(10.), None, &mut WrapScratch::default())
+                .compute_wrap_boundaries("a", wrap_at(px(10.)), &mut WrapScratch::default())
                 .is_empty()
         );
     }
@@ -1303,7 +1454,7 @@ mod tests {
             layout.width = px(indices.len() as f32 * 10.);
             layout.len = text.len();
             assert_eq!(
-                layout.compute_wrap_boundaries(text, px(40.), None, &mut WrapScratch::default()),
+                layout.compute_wrap_boundaries(text, wrap_at(px(40.)), &mut WrapScratch::default()),
                 expected_boundaries
                     .into_iter()
                     .map(|(glyph_ix, content_end)| WrapBoundary {
@@ -1330,7 +1481,7 @@ mod tests {
         layout.len = text.len();
         assert_eq!(
             layout
-                .compute_wrap_boundaries(text, px(60.), None, &mut WrapScratch::default())
+                .compute_wrap_boundaries(text, wrap_at(px(60.)), &mut WrapScratch::default())
                 .as_slice(),
             &[WrapBoundary {
                 run_ix: 0,
@@ -1431,11 +1582,11 @@ mod tests {
         }];
 
         let cold_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        let cold = cold_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+        let cold = cold_cache.layout_wrapped_line("ab", px(0.), &runs, wrap_at(px(0.)));
 
         let warm_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(-px(0.)), None);
-        let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+        warm_cache.layout_wrapped_line("ab", px(0.), &runs, wrap_at(-px(0.)));
+        let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, wrap_at(px(0.)));
 
         assert_eq!(warm.wrap_boundaries, cold.wrap_boundaries);
     }
@@ -1449,10 +1600,18 @@ mod tests {
         }];
         let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
 
-        let unclamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None);
+        let unclamped = cache.layout_wrapped_line(text, px(14.), &runs, wrap_at(px(50.)));
         assert!(unclamped.wrap_boundaries.len() > 1);
 
-        let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
+        let clamped = cache.layout_wrapped_line(
+            text,
+            px(14.),
+            &runs,
+            ShapeOptions {
+                max_lines: Some(1),
+                ..wrap_at(px(50.))
+            },
+        );
         assert!(clamped.wrap_boundaries.is_empty());
     }
 
@@ -1485,7 +1644,7 @@ mod tests {
         let mut starts = vec![0];
         starts.extend(
             layout
-                .compute_wrap_boundaries(text, wrap_width, None, &mut WrapScratch::default())
+                .compute_wrap_boundaries(text, wrap_at(wrap_width), &mut WrapScratch::default())
                 .iter()
                 .map(|boundary| glyphs[boundary.glyph_ix].index),
         );
@@ -1524,7 +1683,14 @@ mod tests {
                 let wrap_width = widest_glyph + px(extra);
                 let wrap = |max_lines| {
                     let mut scratch = WrapScratch::default();
-                    layout.compute_wrap_boundaries(text, wrap_width, max_lines, &mut scratch)
+                    layout.compute_wrap_boundaries(
+                        text,
+                        ShapeOptions {
+                            max_lines,
+                            ..wrap_at(wrap_width)
+                        },
+                        &mut scratch,
+                    )
                 };
                 let all = wrap(None);
                 for max_lines in 1..=3 {

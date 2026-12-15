@@ -511,8 +511,47 @@ impl LineWrapper {
         (text, Cow::Borrowed(runs))
     }
 
-    /// The byte offsets in `text` at which a line break is allowed.
-    pub(crate) fn break_indices(text: &str) -> impl Iterator<Item = usize> {
+    /// Cuts `text` after the first `max_lines` rows of `lines`, its lines wrapped at
+    /// `wrap_width`, and ends the last row with the truncation affix. Gives the text
+    /// unchanged when it has no content after those rows.
+    pub(crate) fn truncate_wrapped_rows<'a>(
+        &mut self,
+        text: SharedString,
+        lines: &[crate::WrappedLine],
+        wrap_width: Pixels,
+        max_lines: usize,
+        truncation_affix: &str,
+        runs: &'a [TextRun],
+    ) -> (SharedString, Cow<'a, [TextRun]>) {
+        let Some(last_row) = row_ranges(lines).nth(max_lines.saturating_sub(1)) else {
+            return (text, Cow::Borrowed(runs));
+        };
+        if text[last_row.end..].trim().is_empty() {
+            return (text, Cow::Borrowed(runs));
+        }
+
+        let mut width = self.width_for_grapheme(truncation_affix);
+        let mut end = last_row.start;
+        for (ix, grapheme) in text[last_row.clone()].grapheme_indices(true) {
+            width += self.width_for_grapheme(grapheme);
+            if width > wrap_width {
+                break;
+            }
+            end = last_row.start + ix + grapheme.len();
+        }
+        let truncated = trim_truncation_end(&text[..end]);
+        let result = SharedString::from(format!("{truncated}{truncation_affix}"));
+        let runs = truncate_runs(
+            runs,
+            truncated.len()..text.len(),
+            truncation_affix,
+            TruncateFrom::End,
+        );
+        (result, Cow::Owned(runs))
+    }
+
+    /// The byte offsets in `text` at which the Unicode line break rules allow a line break.
+    pub fn break_indices(text: &str) -> impl Iterator<Item = usize> {
         icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default())
             .segment_str(text)
     }
@@ -534,6 +573,25 @@ impl LineWrapper {
             .map(|character| self.width_for_char(character))
             .sum()
     }
+}
+
+/// The byte range of each row of `lines` in the text that they hold, with a `\n`
+/// between two lines.
+fn row_ranges(lines: &[crate::WrappedLine]) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut line_start = 0;
+    lines.iter().flat_map(move |line| {
+        let start = line_start;
+        let layout = &line.layout;
+        let len = layout.len();
+        line_start += len + '\n'.len_utf8();
+        let row_starts = iter::once(0).chain(layout.wrap_boundaries.iter().map(|boundary| {
+            layout.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index
+        }));
+        let row_ends = row_starts.clone().skip(1).chain(iter::once(len));
+        row_starts
+            .zip(row_ends)
+            .map(move |(row_start, row_end)| start + row_start..start + row_end.max(row_start))
+    })
 }
 
 fn trim_truncation_end(text: &str) -> &str {
