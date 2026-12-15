@@ -3859,7 +3859,8 @@ pub struct AnyTooltip {
     /// Given the bounds of the tooltip, checks whether the tooltip should still be visible and
     /// updates its state accordingly. This is needed atop the hovered element's mouse move handler
     /// to handle the case where the element is not painted (e.g. via use of `visible_on_hover`).
-    pub check_visible_and_update: Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App) -> bool>,
+    /// The bounds are `None` when another tooltip shows in place of this one.
+    pub check_visible_and_update: Rc<dyn Fn(Option<Bounds<Pixels>>, &mut Window, &mut App) -> bool>,
 }
 
 /// Whether a keystroke should prefer character input or key bindings.

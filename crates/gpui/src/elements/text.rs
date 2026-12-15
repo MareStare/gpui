@@ -3,7 +3,8 @@ use crate::{
     GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement,
     LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapeOptions,
     SharedString, Size, TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace,
-    Window, WrappedLine, WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    Window, WrappedLine, WrappedLineLayout, point, px, register_tooltip_mouse_handlers,
+    set_tooltip_on_window, size,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -1079,6 +1080,26 @@ impl TextLayout {
         None
     }
 
+    /// The top of the row at `y`, clamped to the rows of the text.
+    fn row_top(&self, y: Pixels) -> Pixels {
+        let element_state = self.0.borrow();
+        let element_state = element_state
+            .as_ref()
+            .expect("measurement has not been performed");
+        let top = element_state
+            .bounds
+            .expect("prepaint has not been performed")
+            .top();
+        let line_height = element_state.line_height;
+        let height: Pixels = element_state
+            .lines
+            .iter()
+            .map(|line| line.size(line_height).height)
+            .sum();
+        let row = ((y - top) / line_height).floor().max(0.);
+        top + (line_height * row).min(height - line_height).max(px(0.))
+    }
+
     /// Retrieve the layout for the line containing the given byte index.
     pub fn line_layout_for_index(&self, index: usize) -> Option<Arc<WrappedLineLayout>> {
         let element_state = self.0.borrow();
@@ -1439,10 +1460,22 @@ impl Element for InteractiveText {
                         }
                     });
 
+                    // The tooltip of a range sits under the line where the pointer was when it
+                    // showed, centered on that point.
+                    let anchor = Rc::new({
+                        let text_layout = text_layout.clone();
+                        move |mouse: Point<Pixels>, _: &Window| {
+                            Bounds::new(
+                                point(mouse.x, text_layout.row_top(mouse.y)),
+                                size(px(0.), text_layout.line_height()),
+                            )
+                        }
+                    });
                     register_tooltip_mouse_handlers(
                         &active_tooltip,
                         self.tooltip_id,
                         build_tooltip,
+                        anchor,
                         check_is_hovered,
                         check_is_hovered_during_prepaint,
                         interactive_state.long_press_tooltip_active.clone(),
@@ -1576,6 +1609,52 @@ mod tests {
             let layout = layout.borrow().clone().expect("the label rendered");
             assert_eq!(layout.wrapped_text(), rows, "{text:?}");
         }
+    }
+
+    #[crate::test]
+    fn the_tooltip_of_a_wrapped_text_sits_under_the_row_of_the_pointer(
+        cx: &mut crate::TestAppContext,
+    ) {
+        use crate::{
+            AppContext as _, Context, Modifiers, ParentElement as _, Render, Styled as _, div,
+        };
+        use std::time::Duration;
+
+        struct Tooltip;
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(20.)).h(px(20.))
+            }
+        }
+
+        struct Label;
+        impl Render for Label {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                // Each glyph is 6 px wide, so a row holds four glyphs.
+                div().pt(px(50.)).pl(px(30.)).child(
+                    div()
+                        .w(px(24.))
+                        .text_size(px(10.))
+                        .line_height(px(16.))
+                        .child(
+                            InteractiveText::new("label", StyledText::new("abcdefgh"))
+                                .tooltip(|_, _, cx| Some(cx.new(|_| Tooltip).into())),
+                        ),
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Label);
+        cx.run_until_parked();
+        // The pointer rests on `e`, the first glyph of the second row.
+        cx.simulate_mouse_move(point(px(31.), px(74.)), None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let tooltip = cx
+            .update(|window, _| window.tooltip_bounds.as_ref().map(|tooltip| tooltip.bounds))
+            .expect("the tooltip shows");
+        assert_eq!(tooltip.top(), px(82.));
+        assert_eq!(tooltip.center().x, px(31.));
     }
 
     #[test]
