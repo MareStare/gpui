@@ -997,10 +997,9 @@ fn fs_opaque_quad(input: OpaqueQuadVarying) -> @location(0) vec4<f32> {
 struct Shadow {
     order: u32,
     blur_radius: f32,
-    // The area the shadow paints: the blurred extent of a drop shadow, or the element
-    // that an inset shadow is clipped to.
-    bounds: Bounds,
-    corner_radii: Corners,
+    // The element. An inset shadow paints only inside it, a drop shadow only outside it.
+    element_bounds: Bounds,
+    element_corner_radii: Corners,
     content_mask: Bounds,
     color: Hsla,
     // The shape that is blurred: the silhouette of a drop shadow, or the hole of an
@@ -1009,7 +1008,8 @@ struct Shadow {
     shape_corner_radii: Corners,
     // 0 = drop shadow, 1 = inset shadow.
     inset: u32,
-    pad: u32, // align to 8 bytes
+    // How far a drop shadow paints past its shape.
+    drop_margin: f32,
 }
 
 struct ShadowVarying {
@@ -1092,7 +1092,15 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     var shadow = load_shadow(instance_id);
 
     var out = ShadowVarying();
-    let clipped = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
+    var geometry = shadow.element_bounds;
+    if (shadow.inset == 0u) {
+        // Leave room for the gaussian tail and the anti-aliased edge outside the shadow rect.
+        let margin = shadow.drop_margin;
+        geometry = shadow.shape_bounds;
+        geometry.origin -= vec2<f32>(margin);
+        geometry.size += 2.0 * vec2<f32>(margin);
+    }
+    let clipped = clip_to_mask(unit_vertex, geometry, shadow.content_mask);
     out.position = to_device_position_impl(clipped.position);
     out.color = hsla_to_rgba(shadow.color);
     out.shadow_id = instance_id;
@@ -1120,12 +1128,17 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
         alpha = blurred_rounded_rect(input.position.xy - center, blur);
     }
 
+    let element_distance = quad_sdf(input.position.xy, shadow.element_bounds, shadow.element_corner_radii);
     if (shadow.inset != 0u) {
-        // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
+        // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         alpha = 1.0 - alpha;
-        let element_distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
         alpha *= saturate(0.5 - element_distance);
+    } else {
+        // The drop shadow shows only outside the element, as in CSS. A pixel
+        // that the edge of the element partly covers keeps the part of the
+        // shadow outside the element.
+        alpha *= saturate(0.5 + element_distance);
     }
 
     return blend_color(input.color, alpha);

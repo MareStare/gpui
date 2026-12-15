@@ -319,14 +319,14 @@ fn insert_primitives(scene: &mut Scene, rectangles: &[Rectangle]) {
             Kind::Shadow => scene.insert_primitive(gpui::Shadow {
                 order: 0,
                 blur_radius: gpui::ScaledPixels(6.),
-                bounds: bounds.dilate(gpui::ScaledPixels(18.)),
-                corner_radii: Corners::default(),
+                element_bounds: bounds,
+                element_corner_radii: Corners::all(gpui::ScaledPixels(4.)),
                 content_mask,
                 color: rectangle.color,
                 shape_bounds: bounds,
                 shape_corner_radii: Corners::all(gpui::ScaledPixels(4.)),
                 inset: false.into(),
-                pad: 0,
+                drop_margin: gpui::ScaledPixels(0.),
             }),
             Kind::Underline => scene.insert_primitive(gpui::Underline {
                 order: 0,

@@ -877,14 +877,14 @@ float4 opaque_quad_fragment(OpaqueQuadFragmentInput input): SV_Target {
 struct Shadow {
     uint order;
     float blur_radius;
-    Bounds bounds;
-    Corners corner_radii;
+    Bounds element_bounds;
+    Corners element_corner_radii;
     Bounds content_mask;
     Hsla color;
     Bounds shape_bounds;
     Corners shape_corner_radii;
     uint inset;
-    uint pad; // align to 8 bytes
+    float drop_margin;
 };
 
 struct PreparedBlurredRoundedRect {
@@ -966,7 +966,15 @@ ShadowFragmentInput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id:
     uint shadow_id = batch_start_index + instance_id;
     Shadow shadow = shadows[shadow_id];
 
-    ClippedVertex vertex = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
+    Bounds geometry = shadow.element_bounds;
+    if (shadow.inset == 0u) {
+        // Leave room for the gaussian tail and the anti-aliased edge outside the shadow rect.
+        float margin = shadow.drop_margin;
+        geometry = shadow.shape_bounds;
+        geometry.origin -= margin;
+        geometry.size += 2.0 * margin;
+    }
+    ClippedVertex vertex = clip_to_mask(unit_vertex, geometry, shadow.content_mask);
     float4 device_position = to_device_position_impl(vertex.position);
     float4 color = hsla_to_rgba(shadow.color);
 
@@ -991,12 +999,17 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
         alpha = blurred_rounded_rect(input.position.xy - center, input.blur);
     }
 
+    float element_distance = quad_sdf(input.position.xy, shadow.element_bounds, shadow.element_corner_radii);
     if (shadow.inset != 0u) {
-        // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
+        // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         alpha = 1.0 - alpha;
-        float element_distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
         alpha *= saturate(0.5 - element_distance);
+    } else {
+        // The drop shadow shows only outside the element, as in CSS. A pixel
+        // that the edge of the element partly covers keeps the part of the
+        // shadow outside the element.
+        alpha *= saturate(0.5 + element_distance);
     }
 
     return input.color * float4(1., 1., 1., alpha);

@@ -559,8 +559,19 @@ vertex ShadowFragmentInput shadow_vertex(
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   Shadow shadow = shadows[shadow_id];
 
+  Bounds_ScaledPixels geometry = shadow.element_bounds;
+  if (shadow.inset == 0u) {
+    // Leave room for the gaussian tail and the anti-aliased edge outside the
+    // shadow rect.
+    float margin = shadow.drop_margin;
+    geometry = shadow.shape_bounds;
+    geometry.origin.x -= margin;
+    geometry.origin.y -= margin;
+    geometry.size.width += 2. * margin;
+    geometry.size.height += 2. * margin;
+  }
   ClippedVertex clipped =
-      clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask.bounds);
+      clip_to_mask(unit_vertex, geometry, shadow.content_mask.bounds);
   float4 device_position =
       to_device_position_impl(clipped.position, viewport_size);
   float4 color = hsla_to_rgba(shadow.color);
@@ -597,13 +608,19 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     alpha = blurred_rounded_rect(input.position.xy - center, blur);
   }
 
+  float element_distance =
+      quad_sdf(input.position.xy, shadow.element_bounds,
+               shadow.element_corner_radii);
   if (shadow.inset != 0u) {
-    // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
     // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
+    // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
     alpha = 1. - alpha;
-    float element_distance =
-        quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
     alpha *= saturate(0.5 - element_distance);
+  } else {
+    // The drop shadow shows only outside the element, as in CSS. A pixel
+    // that the edge of the element partly covers keeps the part of the
+    // shadow outside the element.
+    alpha *= saturate(0.5 + element_distance);
   }
 
   return input.color * float4(1., 1., 1., alpha);
