@@ -1565,6 +1565,15 @@ pub struct Window {
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
+    /// Whether a tab step moved the focus that the current draw shows.
+    drawn_tab_step: bool,
+    /// The element that the next draw scrolls into view: the new focus of
+    /// a tab step, or the element of [`Window::reveal`].
+    requested_reveal: Option<FocusId>,
+    /// The focus that a tab step gave since the last draw.
+    tab_step: Option<FocusId>,
+    /// The element that the current draw scrolls into view.
+    focus_reveal: Option<FocusId>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
     /// input session can restart the IME connection).
@@ -2775,6 +2784,10 @@ impl Window {
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
+            drawn_tab_step: false,
+            requested_reveal: None,
+            tab_step: None,
+            focus_reveal: None,
             last_text_input_configuration: None,
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -3090,6 +3103,7 @@ impl Window {
         }
 
         self.end_composition_before_focusing_native_view(handle.id, cx);
+        self.drop_tab_step();
         self.focus = Some(handle.id);
         self.sync_native_view_focus();
         self.focus_generation = self.focus_generation.wrapping_add(1);
@@ -3109,6 +3123,7 @@ impl Window {
         if self.focus.is_some() {
             self.focus_generation = self.focus_generation.wrapping_add(1);
         }
+        self.drop_tab_step();
         self.focus = None;
         self.sync_native_view_focus();
         self.refresh();
@@ -3120,26 +3135,71 @@ impl Window {
         self.focus_enabled = false;
     }
 
-    /// Move focus to next tab stop.
+    /// Move focus to next tab stop. From a focus in a group that wraps, the
+    /// step stays in that group. The scroll containers of the new focus
+    /// scroll to show it.
     pub fn focus_next(&mut self, cx: &mut App) {
         if !self.focus_enabled {
             return;
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.step_focus(&handle, cx);
         }
     }
 
-    /// Move focus to previous tab stop.
+    /// Move focus to previous tab stop. From a focus in a group that wraps,
+    /// the step stays in that group. The scroll containers of the new focus
+    /// scroll to show it.
     pub fn focus_prev(&mut self, cx: &mut App) {
         if !self.focus_enabled {
             return;
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.step_focus(&handle, cx);
         }
+    }
+
+    /// Focuses `handle` for a tab step. A step to the focused stop changes
+    /// nothing, so it draws nothing and reveals nothing.
+    fn step_focus(&mut self, handle: &FocusHandle, cx: &mut App) {
+        if self.focus != Some(handle.id) {
+            self.focus(handle, cx);
+            self.tab_step = Some(handle.id);
+            self.requested_reveal = Some(handle.id);
+        }
+    }
+
+    /// Drops the tab step that the window has not drawn yet, with its
+    /// reveal, as the focus moves elsewhere.
+    fn drop_tab_step(&mut self) {
+        if let Some(step) = self.tab_step.take()
+            && self.requested_reveal == Some(step)
+        {
+            self.requested_reveal = None;
+        }
+    }
+
+    /// Scrolls each scroll container around the element of `handle` the
+    /// least distance that shows it, as a tab step to it does. The scroll
+    /// happens in the next draw. A call in a draw, such as from a focus
+    /// listener, scrolls in the draw after it.
+    pub fn reveal(&mut self, handle: &FocusHandle) {
+        self.requested_reveal = Some(handle.id);
+        self.refresh();
+    }
+
+    /// The element that this draw scrolls into view.
+    pub(crate) fn focus_reveal(&self) -> Option<FocusId> {
+        self.focus_reveal
+    }
+
+    /// Whether a tab step moved the focus and the window has not drawn the
+    /// step yet. The focus listeners of the draw that shows the step see
+    /// it.
+    pub fn tab_step_pending(&self) -> bool {
+        self.drawn_tab_step || self.tab_step.is_some()
     }
 
     /// Accessor for the text system.
@@ -4274,6 +4334,8 @@ impl Window {
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
         self.requested_autoscroll = None;
+        self.drawn_tab_step = self.tab_step.take().is_some();
+        self.focus_reveal = self.requested_reveal.take();
 
         // Restore the previously-used input handler.
         // Place it back into a None slot (left by a previous .take()) so that
@@ -4405,6 +4467,8 @@ impl Window {
                 .clone()
                 .retain(|listener| listener(&event, self, cx));
         }
+        self.drawn_tab_step = false;
+        self.focus_reveal = None;
 
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.record_entities_accessed(cx);
@@ -4414,8 +4478,8 @@ impl Window {
         // Focus listeners may move focus (e.g. a dock forwarding focus to its active
         // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
         // schedule another frame here to render the new focus state and dispatch the
-        // resulting focus events.
-        if self.focus != focus_before_listeners {
+        // resulting focus events, and to show a reveal that a focus listener asks for.
+        if self.focus != focus_before_listeners || self.requested_reveal.is_some() {
             self.refresh();
         }
         self.needs_present.set(true);
@@ -5387,8 +5451,21 @@ impl Window {
     /// Executes the given closure within the context of a tab group.
     #[inline]
     pub fn with_tab_group<R>(&mut self, index: Option<isize>, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_tab_group_wrapping(index, false, f)
+    }
+
+    /// Executes the given closure within the context of a tab group. When the
+    /// group `wraps`, [`Self::focus_next`] and [`Self::focus_prev`] from a
+    /// focus in it stay in it.
+    #[inline]
+    pub(crate) fn with_tab_group_wrapping<R>(
+        &mut self,
+        index: Option<isize>,
+        wraps: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         if let Some(index) = index {
-            self.next_frame.tab_stops.begin_group(index);
+            self.next_frame.tab_stops.begin_group(index, wraps);
             let result = f(self);
             self.next_frame.tab_stops.end_group();
             result
