@@ -66,5 +66,5 @@ uuid.workspace = true
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui = { path = "../../crates/gpui", default-features = false , package = "gpui", features = ["test-support"] }
 gpui_platform_apple = { path = "../../crates/gpui_platform_apple", package = "gpui_platform_apple", features = ["test-support"] }
-objc2-app-kit = { workspace = true, features = ["objc2-core-graphics"] }
+objc2-app-kit = { workspace = true, features = ["NSEvent", "objc2-core-graphics"] }
 objc2-core-graphics = { workspace = true, features = ["CGEvent", "CGEventTypes", "CGRemoteOperation", "objc2"] }
