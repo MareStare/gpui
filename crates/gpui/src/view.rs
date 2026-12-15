@@ -41,7 +41,8 @@ impl AnyView {
     /// Embed this view as a cached [`ViewElement`] laid out at `style`.
     ///
     /// The rendered subtree is recycled from the previous frame unless
-    /// [Context::notify] was called on the backing entity since it was rendered
+    /// [Context::notify] was called since it was rendered on the backing
+    /// entity or on an entity that the subtree accessed in its last draw
     /// (or [Window::refresh] is called, which ignores caching).
     pub fn cached(self, style: StyleRefinement) -> ViewElement<AnyView> {
         self.into_element().cached(style)
@@ -249,8 +250,9 @@ impl<T: Render> View for Entity<T> {
 impl<T: Render> Entity<T> {
     /// Embed this entity as a cached [`ViewElement`] laid out at `style`.
     ///
-    /// The rendered subtree is reused until the entity is notified (or the
-    /// cached bounds / text style change). Caching requires a definite size:
+    /// The rendered subtree is reused until the entity, or an entity that the
+    /// subtree accessed in its last draw, is notified (or the cached bounds /
+    /// text style change). Caching requires a definite size:
     /// a cached view is laid out from `style` and is *not* measured from its
     /// contents. Use [`ViewElement::new`] (or `.child(entity)`) for the
     /// uncached case.
@@ -648,6 +650,9 @@ fn paint_view(
 
                     let paint_end = window.paint_index();
                     element_state.paint_range = paint_start..paint_end;
+                    window
+                        .next_frame
+                        .add_reader(entity_id, &element_state.accessed_entities);
 
                     ((), element_state)
                 },
@@ -668,4 +673,122 @@ fn paint_component(
     window.with_id(ElementId::Name(name.into()), |window| {
         element.as_mut().unwrap().paint(window, cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, StyleRefinement,
+        Styled as _, TestAppContext, Window, canvas, deferred, div, px, size,
+    };
+
+    /// The pass of the draw in which a reader reads its model.
+    #[derive(Clone, Copy)]
+    enum Pass {
+        Render,
+        Paint,
+        Deferred,
+    }
+
+    struct Reader {
+        model: Entity<u32>,
+        pass: Pass,
+        renders: usize,
+    }
+
+    impl Render for Reader {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let model = self.model.clone();
+            let paint = canvas(|_, _, _| {}, move |_, (), _, cx| _ = model.read(cx));
+            match self.pass {
+                Pass::Render => {
+                    _ = self.model.read(cx);
+                    div().size_full()
+                }
+                Pass::Paint => div().size_full().child(paint.size_full()),
+                Pass::Deferred => div().size_full().child(deferred(paint.size(px(10.)))),
+            }
+        }
+    }
+
+    /// A cached view that holds a cached reader.
+    struct Outer(Entity<Reader>);
+
+    impl Render for Outer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                self.0
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    struct Root {
+        readers: Vec<Entity<Reader>>,
+        outer: Entity<Outer>,
+    }
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let cached = StyleRefinement::default().w(px(100.)).h(px(20.));
+            div()
+                .size_full()
+                .children(
+                    self.readers
+                        .iter()
+                        .map(|reader| reader.clone().cached(cached.clone())),
+                )
+                .child(self.outer.clone().cached(cached))
+        }
+    }
+
+    /// A notify of an entity renders again each cached view whose last draw
+    /// read it, in any pass and also when the frame before reused the view.
+    /// A notify of another entity renders none.
+    #[crate::test]
+    fn test_a_notify_renders_the_cached_views_that_read_the_entity(cx: &mut TestAppContext) {
+        let model = cx.new(|_| 0_u32);
+        let other = cx.new(|_| 0_u32);
+        let reader = |pass, cx: &mut TestAppContext| {
+            let model = model.clone();
+            cx.new(|_| Reader {
+                model,
+                pass,
+                renders: 0,
+            })
+        };
+        let mut readers: Vec<_> = [Pass::Render, Pass::Paint, Pass::Deferred]
+            .into_iter()
+            .map(|pass| reader(pass, cx))
+            .collect();
+        let inner = reader(Pass::Render, cx);
+        let outer = cx.new(|_| Outer(inner.clone()));
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let readers = readers.clone();
+            move |_, _| Root { readers, outer }
+        });
+        readers.push(inner);
+        cx.run_until_parked();
+        let renders = |cx: &mut TestAppContext| -> Vec<usize> {
+            cx.read(|cx| readers.iter().map(|r| r.read(cx).renders).collect())
+        };
+        assert_eq!(renders(cx), [1; 4]);
+
+        // The root renders and reuses each reader.
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(renders(cx), [1; 4]);
+
+        other.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(renders(cx), [1; 4]);
+
+        for drawn in 2..4 {
+            model.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            assert_eq!(renders(cx), [drawn; 4]);
+        }
+    }
 }

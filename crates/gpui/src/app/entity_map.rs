@@ -235,12 +235,21 @@ impl EntityMap {
     /// Ends the innermost scope, adds its accessed entities to the scope
     /// around it, and returns them.
     pub fn pop_access_scope(&mut self) -> FxHashSet<EntityId> {
-        let accessed_entities = self.accessed_entities.get_mut();
-        let Some(scope) = accessed_entities.scopes.pop() else {
+        let scope = self.pop_isolated_access_scope();
+        self.accessed_entities
+            .get_mut()
+            .innermost()
+            .extend(scope.iter().copied());
+        scope
+    }
+
+    /// Ends the innermost scope and returns its accessed entities. The scope
+    /// around it does not get them.
+    pub fn pop_isolated_access_scope(&mut self) -> FxHashSet<EntityId> {
+        let Some(scope) = self.accessed_entities.get_mut().scopes.pop() else {
             debug_assert!(false, "popped an access scope that wasn't pushed");
             return FxHashSet::default();
         };
-        accessed_entities.innermost().extend(scope.iter().copied());
         scope
     }
 

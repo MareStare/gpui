@@ -1538,23 +1538,11 @@ impl App {
     }
 
     /// Returns whether a window's last frame read this entity without drawing it as a view.
-    /// Notifying such an entity doesn't redraw the views that read it.
-    ///
-    /// A window that is being updated counts as such a read. `false` covers only the views
-    /// on the path from the entity's view node to the window root. A frame keeps one view
-    /// node per entity, so notifying doesn't redraw other cached views that read the entity
-    /// or draw it a second time.
-    pub fn is_read_without_view(&self, entity_id: EntityId) -> bool {
-        self.tracked_entities
-            .iter()
-            .filter(|(_, entities)| entities.contains(&entity_id))
-            .any(|(window_id, _)| {
-                let Some(Some(window)) = self.windows.get(*window_id) else {
-                    return true;
-                };
-                let dispatch_tree = &window.rendered_frame.dispatch_tree;
-                dispatch_tree.view_path_reversed(entity_id).next().is_none()
-            })
+    /// A notify of an entity renders again each view whose last draw read it, so this is
+    /// always false.
+    #[deprecated(note = "a notify of an entity renders again each view that read it")]
+    pub fn is_read_without_view(&self, _entity_id: EntityId) -> bool {
+        false
     }
 
     #[inline(always)]
@@ -1599,6 +1587,37 @@ impl App {
         self.entities.push_access_scope();
         let result = callback(self);
         (result, self.entities.pop_access_scope())
+    }
+
+    /// Runs `callback` and returns the entities that it read or updated.
+    /// The accesses stay out of the enclosing scope: a view that runs
+    /// `callback` in its draw does not render again when one of them is
+    /// notified. For a value that a view shows and that is computed from
+    /// other entities, so that the view depends only on the value.
+    pub fn isolated_reads<R>(
+        &mut self,
+        callback: impl FnOnce(&mut App) -> R,
+    ) -> (R, FxHashSet<EntityId>) {
+        self.entities.push_access_scope();
+        let result = callback(self);
+        (result, self.entities.pop_isolated_access_scope())
+    }
+
+    /// Calls `on_notify` after each notify of the entity `entity_id`, such
+    /// as an entity that [`Self::isolated_reads`] reports. The observer
+    /// starts after the current effects, so it misses a notify within them.
+    pub fn observe_entity_id(
+        &mut self,
+        entity_id: EntityId,
+        mut on_notify: impl FnMut(&mut App) + 'static,
+    ) -> Subscription {
+        self.new_observer(
+            entity_id,
+            Box::new(move |cx| {
+                on_notify(cx);
+                true
+            }),
+        )
     }
 
     pub(crate) fn record_entities_accessed(
