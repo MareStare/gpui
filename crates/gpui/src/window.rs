@@ -1255,6 +1255,15 @@ impl Frame {
             .into_inner()
     }
 
+    /// Compare deferred priority independently of window-local hitbox IDs.
+    #[cfg(test)]
+    pub(crate) fn deferred_hitbox_indices(&self) -> (Range<usize>, Vec<Range<usize>>) {
+        (
+            self.deferred_hitbox_range.clone(),
+            self.deferred_hitbox_order.clone(),
+        )
+    }
+
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
         if self.deferred_hitbox_order.is_empty() {
             return Self::hit_test_in_order(position, self.hitboxes.iter().rev());

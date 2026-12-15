@@ -153,10 +153,25 @@ pub(crate) struct DispatchSnapshot {
 impl DispatchTree {
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Vec<DispatchSnapshot> {
+        for (&id, &node) in &self.focusable_node_ids {
+            assert_eq!(self.node(node).focus_id, Some(id), "stale focus lookup");
+        }
+        for (&id, &node) in &self.view_node_ids {
+            assert_eq!(self.node(node).view_id, Some(id), "stale view lookup");
+        }
         self.nodes
             .iter()
             .enumerate()
             .map(|(ix, node)| {
+                if let Some(id) = node.focus_id {
+                    assert!(
+                        self.focusable_node_ids.contains_key(&id),
+                        "missing focus at {ix}"
+                    );
+                }
+                if let Some(id) = node.view_id {
+                    assert!(self.view_node_ids.contains_key(&id), "missing view at {ix}");
+                }
                 assert!(
                     node.parent.is_none_or(|parent| parent.0 < ix),
                     "invalid dispatch parent at {ix}"

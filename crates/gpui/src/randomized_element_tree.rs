@@ -877,24 +877,33 @@ impl RandomizedElementTree {
         window.dispatch_event(input, cx);
     }
 
+    fn workspace_position(target: usize) -> crate::Point<Pixels> {
+        point(
+            px(50. + (target % 5) as f32 * 128.),
+            px(30. + (target / 5 % 4) as f32 * 28.),
+        )
+    }
+
     /// One step of the workspace benchmark, also replayed by the forced-refresh
     /// test. Start with a visible edit rather than a potentially inert mouse move.
-    pub fn workspace_update(&mut self, step: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn workspace_update(root: &Entity<Self>, step: usize, window: &mut Window, cx: &mut App) {
         use RandomizedElementTreeMutationKind::*;
         match step % 8 {
             0 => {
-                self.apply_mutation(RootColor, cx);
+                root.update(cx, |tree, cx| tree.apply_mutation(RootColor, cx));
             }
             2 | 6 => {
-                // Move across the first few rows. Use model coordinates so a
-                // stale frame cannot change which event the next frame sees.
-                let target = step / 4;
+                // Alternate entering and leaving the workspace group. Moving
+                // between arbitrary controls can hit empty space twice and
+                // measure a no-op instead of a hover transition.
+                let position = if step % 8 == 2 {
+                    Self::workspace_position(step / 8)
+                } else {
+                    point(px(-1.), px(-1.))
+                };
                 window.dispatch_event(
                     crate::PlatformInput::MouseMove(crate::MouseMoveEvent {
-                        position: point(
-                            px(50. + (target % 5) as f32 * 128.),
-                            px(30. + (target / 5 % 4) as f32 * 28.),
-                        ),
+                        position,
                         modifiers: crate::Modifiers::default(),
                         pressed_button: None,
                     }),
@@ -902,15 +911,17 @@ impl RandomizedElementTree {
                 );
             }
             index => {
-                self.apply_mutation(
-                    match index {
-                        1 | 5 => ChildText,
-                        3 => ChildPopup,
-                        4 => ChildBounds,
-                        _ => ChildTextStyle,
-                    },
-                    cx,
-                );
+                root.update(cx, |tree, cx| {
+                    tree.apply_mutation(
+                        match index {
+                            1 | 5 => ChildText,
+                            3 => ChildPopup,
+                            4 => ChildBounds,
+                            _ => ChildTextStyle,
+                        },
+                        cx,
+                    )
+                });
             }
         }
     }
@@ -3322,9 +3333,11 @@ fn render_node_body(
             element.overflow_scroll().track_scroll(handle)
         })
         .when(control && node.id % 5 == 1, |element| {
-            element
-                .tooltip(|_, cx| cx.new(|_| ControlPreview).into())
-                .on_drag(ControlDrag, |_, _, _, cx| cx.new(|_| ControlPreview))
+            // Only the deterministic test dispatcher can advance the tooltip
+            // deadline at a fixed step. Don't race a real timer in Criterion.
+            #[cfg(test)]
+            let element = element.tooltip(|_, cx| cx.new(|_| ControlPreview).into());
+            element.on_drag(ControlDrag, |_, _, _, cx| cx.new(|_| ControlPreview))
         })
         .when(node.features.click_handler, |element| {
             element.cursor_pointer().on_click(|_event, _window, _cx| {})
@@ -3572,6 +3585,11 @@ mod tests {
         dispatch: Vec<crate::key_dispatch::DispatchSnapshot>,
         tabs: Vec<TabOperation>,
         focus: Option<usize>,
+        deferred_hitboxes: (std::ops::Range<usize>, Vec<std::ops::Range<usize>>),
+        cursor_styles: Vec<(Option<usize>, crate::CursorStyle)>,
+        tooltips: Vec<bool>,
+        input_handlers: Vec<bool>,
+        images: Vec<(crate::ImageId, usize)>,
         mouse_listeners: usize,
         counts: PrimitiveCounts,
         quads: Vec<crate::Quad>,
@@ -3587,6 +3605,16 @@ mod tests {
             use crate::tab_stop::TabStopOperation;
             let frame = &window.rendered_frame;
             let dispatch = &frame.dispatch_tree;
+            assert!(
+                frame.mouse_listeners.iter().all(Option::is_some),
+                "missing mouse listener"
+            );
+            let hitbox_indices: FxHashMap<_, _> = frame
+                .hitboxes
+                .iter()
+                .enumerate()
+                .map(|(ix, hitbox)| (hitbox.id, ix))
+                .collect();
             let tabs = frame
                 .tab_stops
                 .insertion_history
@@ -3641,7 +3669,27 @@ mod tests {
             Self {
                 dispatch: dispatch.snapshot(),
                 tabs,
-                focus: frame.focus.and_then(|id| dispatch.focus_index(id)),
+                focus: frame
+                    .focus
+                    .map(|id| dispatch.focus_index(id).expect("focused node missing")),
+                deferred_hitboxes: frame.deferred_hitbox_indices(),
+                cursor_styles: frame
+                    .cursor_styles
+                    .iter()
+                    .map(|request| {
+                        (
+                            request.hitbox_id.map(|id| hitbox_indices[&id]),
+                            request.style,
+                        )
+                    })
+                    .collect(),
+                tooltips: frame.tooltip_requests.iter().map(Option::is_some).collect(),
+                input_handlers: frame.input_handlers.iter().map(Option::is_some).collect(),
+                images: frame
+                    .painted_images
+                    .iter()
+                    .map(|image| (image.image_id, image.frame_index))
+                    .collect(),
                 mouse_listeners: frame.mouse_listeners.len(),
                 counts,
                 quads: scene.quads.clone(),
@@ -4114,11 +4162,11 @@ mod tests {
         compare_frames(config, FrameDriver::WhenDirty, &mut rng, cx);
     }
 
-    #[gpui::test(iterations = 2)]
+    #[gpui::test(iterations = 2, seeds(29))]
     fn workspace_frames_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         compare_frames(
             RandomizedElementTreeConfig::workspace(rng.random(), 64),
-            FrameDriver::EveryStep,
+            FrameDriver::WhenDirty,
             &mut rng,
             cx,
         );
@@ -4129,7 +4177,7 @@ mod tests {
     fn workspace_invalidation_matches_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         compare_frames(
             RandomizedElementTreeConfig::workspace(rng.random(), 64),
-            FrameDriver::WhenDirty,
+            FrameDriver::AdjacentHover,
             &mut rng,
             cx,
         );
@@ -4138,8 +4186,27 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum FrameDriver {
         WhenDirty,
-        EveryStep,
+        AdjacentHover,
         CachedUpdates,
+    }
+
+    fn observe_frame(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        reference: bool,
+    ) -> (SceneSnapshot, Vec<HitboxSnapshot>) {
+        cx.update_window(handle, |_, window, cx| {
+            if reference {
+                window.clear_layout_cache();
+                window.refresh();
+            }
+            // Unconditional candidate draws can mask missed notifications.
+            if window.invalidator.is_dirty() {
+                window.draw(cx).clear(cx);
+            }
+            snapshot_with_hitboxes(window)
+        })
+        .unwrap()
     }
 
     fn compare_frames(
@@ -4163,14 +4230,27 @@ mod tests {
         use RandomizedElementTreeMutationKind::*;
         // Scale and rem-size changes are covered by the layout oracle below.
         // This driver keeps the coordinate system fixed between input events.
-        // Input cases use the non-hovering cached fixture. Hover and
-        // scrolling together need a separate check for event-driven redraws.
-        let steps = if driver == FrameDriver::CachedUpdates {
-            26
-        } else {
-            24
+        let steps = match config.paint {
+            TreePaint::Oracle => 26,
+            TreePaint::Controls => 25,
+            TreePaint::Workspace | TreePaint::PathStress | TreePaint::Pathless => 24,
         };
+        let initial = [0, 1].map(|i| observe_frame(apps[i], windows[i].0, i == 1));
+        assert_eq!(initial[0], initial[1], "initial frame for {config:?}");
         for step in 0..steps {
+            // Both apps share the deterministic dispatcher. Advance it once
+            // after hover entry, before either window handles the next press.
+            if config.paint == TreePaint::Controls && step == 2 {
+                apps[0].run_until_parked();
+                apps[0]
+                    .dispatcher
+                    .advance_clock(std::time::Duration::from_millis(600));
+                apps[0].run_until_parked();
+                let [hovered, refreshed] =
+                    [0, 1].map(|index| observe_frame(apps[index], windows[index].0, index == 1));
+                assert!(hovered.0.tooltips.contains(&true));
+                assert_eq!(hovered, refreshed, "tooltip frame for {config:?}");
+            }
             let change = match (config.paint, step) {
                 (TreePaint::Workspace | TreePaint::Controls, _) | (_, 0) => None,
                 // Scroll and focus alongside an edit. A skipped draw may
@@ -4197,14 +4277,28 @@ mod tests {
             let [actual, expected] = [0, 1].map(|index| {
                 let cx = &mut *apps[index];
                 let (window, root) = &windows[index];
-                if config.paint == TreePaint::Controls {
+                if config.paint == TreePaint::Controls && step == 24 {
+                    root.update(cx, |tree, cx| tree.toggle_shared_style(cx));
+                } else if config.paint == TreePaint::Controls {
                     cx.update_window(*window, |_, window, cx| {
                         RandomizedElementTree::control_update(root, step, window, cx);
                     })
                     .unwrap();
                 } else if config.paint == TreePaint::Workspace {
                     cx.update_window(*window, |_, window, cx| {
-                        root.update(cx, |tree, cx| tree.workspace_update(step, window, cx));
+                        if driver == FrameDriver::AdjacentHover && step % 4 == 2 {
+                            // Keep the original seed-29 repro: moving directly
+                            // between siblings after a layout change can miss a draw.
+                            window.dispatch_event(
+                                crate::PlatformInput::MouseMove(crate::MouseMoveEvent {
+                                    position: RandomizedElementTree::workspace_position(step / 4),
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                        } else {
+                            RandomizedElementTree::workspace_update(root, step, window, cx);
+                        }
                     })
                     .unwrap();
                 } else if let Some(kind) = change {
@@ -4226,21 +4320,7 @@ mod tests {
                     })
                     .unwrap();
                 }
-                cx.update_window(*window, |_, window, cx| {
-                    if index == 1 {
-                        window.clear_layout_cache();
-                        window.refresh();
-                    }
-                    // Unconditional draws can mask missed notifications.
-                    if step == 0
-                        || driver == FrameDriver::EveryStep
-                        || window.invalidator.is_dirty()
-                    {
-                        window.draw(cx).clear(cx);
-                    }
-                    snapshot_with_hitboxes(window)
-                })
-                .unwrap()
+                observe_frame(cx, *window, index == 1)
             });
             if actual != expected {
                 fn first_diff<T: PartialEq>(a: &[T], b: &[T]) -> Option<usize> {
@@ -4253,7 +4333,8 @@ mod tests {
                     "stale frame at step {step}, {change:?}, {config:?}: {:?} vs {:?}; \
                      first differing indices: quad {:?}, shadow {:?}, underline {:?}, path {:?}, \
                      sprite {:?}, hitbox {:?}, dispatch {:?}, tabs {:?}; focus {:?} vs {:?}, \
-                     listeners {} vs {}; element IDs match: {}",
+                     listeners {} vs {}; element IDs match: {}; deferred hitboxes {:?}, cursors {:?}, \
+                     tooltips {:?}, input handlers {:?}, images {:?}",
                     actual.0.counts,
                     expected.0.counts,
                     first_diff(&actual.0.quads, &expected.0.quads),
@@ -4268,7 +4349,12 @@ mod tests {
                     expected.0.focus,
                     actual.0.mouse_listeners,
                     expected.0.mouse_listeners,
-                    actual.0.element_ids == expected.0.element_ids
+                    actual.0.element_ids == expected.0.element_ids,
+                    (&actual.0.deferred_hitboxes, &expected.0.deferred_hitboxes),
+                    first_diff(&actual.0.cursor_styles, &expected.0.cursor_styles),
+                    first_diff(&actual.0.tooltips, &expected.0.tooltips),
+                    first_diff(&actual.0.input_handlers, &expected.0.input_handlers),
+                    first_diff(&actual.0.images, &expected.0.images)
                 );
             }
         }

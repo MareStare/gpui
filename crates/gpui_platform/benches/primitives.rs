@@ -606,14 +606,36 @@ fn paint_rectangles(case: &Case, cx: &mut BenchAppContext) {
                     && counts.monochrome_sprites + counts.subpixel_sprites > 100,
                 "incomplete editor frame: {counts:?}"
             );
-            // Require the intended overlap, not a fixed number of batches:
-            // renderers are free to improve batching.
+            // Each popup must cover text drawn since the previous shadow,
+            // including the first popup over the editor. Don't fix a batch count.
             assert!(
                 scene.shadows.windows(2).all(|pair| {
-                    pair[0].bounds.intersects(&pair[1].bounds) && pair[0].order < pair[1].order
+                    pair[0].shape_bounds.intersects(&pair[1].shape_bounds)
+                        && pair[0].order < pair[1].order
                 }),
                 "editor overlays must overlap across draw orders"
             );
+            let mut previous = None;
+            for shadow in &scene.shadows {
+                let covers = |order, bounds| {
+                    previous.is_none_or(|lower| order >= lower)
+                        && order < shadow.order
+                        && shadow.shape_bounds.intersects(bounds)
+                };
+                assert!(
+                    scene
+                        .monochrome_sprites
+                        .iter()
+                        .any(|s| covers(s.order, &s.bounds))
+                        || scene
+                            .subpixel_sprites
+                            .iter()
+                            .any(|s| covers(s.order, &s.bounds)),
+                    "{case}: overlay at order {} does not cover preceding text",
+                    shadow.order
+                );
+                previous = Some(shadow.order);
+            }
         }
         window
             .rendered_scene()

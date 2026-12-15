@@ -102,24 +102,6 @@ impl Driver {
         }
     }
 
-    fn frame(
-        &self,
-        cx: &mut TestAppContext,
-        reference: bool,
-    ) -> (SceneSnapshot, Vec<HitboxSnapshot>) {
-        cx.update_window(self.window, |_, window, cx| {
-            if reference {
-                window.clear_layout_cache();
-                window.refresh();
-            }
-            if window.invalidator.is_dirty() {
-                window.draw(cx).clear(cx);
-            }
-            snapshot_with_hitboxes(window)
-        })
-        .unwrap()
-    }
-
     fn schedule(&self, cx: &mut TestAppContext) {
         let leaf = self.child.upgrade().unwrap();
         cx.update_window(self.window, |_, window, cx| {
@@ -195,7 +177,7 @@ fn first_frame_and_listener_lifetime(cx: &mut TestAppContext) {
                     .unwrap(),
                 _ => {}
             }
-            let frame = driver.frame(app, i == 1);
+            let frame = observe_frame(app, driver.window, i == 1);
             assert!(frame.0.focus.is_some());
             assert!(old.upgrade().is_none(), "old listener survived step {step}");
             driver.dispatch(app);
@@ -213,7 +195,7 @@ fn first_frame_and_listener_lifetime(cx: &mut TestAppContext) {
             root.child.take();
             cx.notify();
         });
-        driver.frame(app, false);
+        observe_frame(app, driver.window, false);
         assert!(driver.child.upgrade().is_none());
         assert!(last.upgrade().is_none());
         driver.dispatch(app);
@@ -231,10 +213,12 @@ impl Render for Retry {
         let retry = self.0;
         canvas(
             move |_, window, cx| {
-                let mut attempt = |window: &mut Window, x| {
+                let attempt = |window: &mut Window, cx: &mut App, id, x| {
                     let mut element = div()
-                        .id("attempt")
+                        .id(ElementId::NamedInteger("randomized-element".into(), id))
                         .size(px(20.))
+                        .key_context("Attempt")
+                        .tab_index(0)
                         .on_click(|_, _, _| {})
                         .child(deferred(div().size(px(8.)).bg(crate::rgb(0xff0000))))
                         .into_any_element();
@@ -249,7 +233,12 @@ impl Render for Retry {
                 if retry {
                     window
                         .transact(|window| {
-                            let _aborted = attempt(window, 80.);
+                            let _aborted = attempt(window, cx, 1, 80.);
+                            window.set_tooltip(crate::AnyTooltip {
+                                view: cx.new(|_| ControlPreview).into(),
+                                mouse_position: point(px(80.), px(0.)),
+                                check_visible_and_update: Rc::new(|_, _, _| true),
+                            });
                             window.insert_hitbox(
                                 Bounds::new(point(px(80.), px(0.)), size(px(10.), px(10.))),
                                 HitboxBehavior::BlockMouse,
@@ -258,7 +247,7 @@ impl Render for Retry {
                         })
                         .unwrap_err();
                 }
-                attempt(window, 5.)
+                attempt(window, cx, 2, 5.)
             },
             |_, mut element, window, cx| element.paint(window, cx),
         )
@@ -268,13 +257,30 @@ impl Render for Retry {
 
 #[gpui::test]
 fn rejected_prepaint_leaves_only_committed_output(cx: &mut TestAppContext) {
-    let [retry, direct] = [true, false].map(|retry| {
+    let [mut retry, direct] = [true, false].map(|retry| {
         let window = AnyWindowHandle::from(cx.open_window(WINDOW_SIZE, |_, _| Retry(retry)));
         let frame = draw_window_with_hitboxes(window, cx);
+        // A transaction rolls back registrations, not the element-state map.
+        // A rejected key must not be carried into the next committed frame.
+        cx.update_window(window, |root, _, cx| {
+            root.downcast::<Retry>().unwrap().update(cx, |view, cx| {
+                view.0 = false;
+                cx.notify();
+            });
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update_window(window, |_, window, _| SceneSnapshot::from_window(window)
+                .element_ids)
+                .unwrap(),
+            BTreeSet::from([2])
+        );
         cx.update_window(window, |_, window, _| window.remove_window())
             .unwrap();
         frame
     });
     assert!(!direct.1.is_empty() && !direct.0.quads.is_empty());
+    assert_eq!(direct.0.element_ids, BTreeSet::from([2]));
+    retry.0.element_ids.remove(&1);
     assert_eq!(retry, direct);
 }
