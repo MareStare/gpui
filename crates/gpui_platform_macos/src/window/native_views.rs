@@ -82,6 +82,8 @@ pub(super) struct NativeViews {
     stacking: Vec<NativeViewId>,
     /// The color the window was last given behind its native views.
     pub(super) background: Option<Rgba>,
+    /// Whether the last scene showed a native view.
+    shown: bool,
     pub(super) hit_test_callback: Option<HitTestCallback>,
     pub(super) focused_callback: Option<Box<dyn FnMut(NativeViewId)>>,
     pub(super) key_down_before_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
@@ -327,6 +329,26 @@ fn container_class() -> &'static AnyClass {
 /// offers key equivalents to the view that has keyboard input itself.
 extern "C" fn container_perform_key_equivalent(_: &AnyObject, _: Sel, _: *mut AnyObject) -> Bool {
     Bool::NO
+}
+
+/// Whether the layer of the window's content shows what is behind it. Native
+/// views sit beneath the layer, so it is transparent while a scene shows one.
+/// Where the layer is transparent and nothing covers it, the window's
+/// background shows.
+pub(super) fn layer_transparent(state: &MacWindowState) -> bool {
+    state.background_appearance != WindowBackgroundAppearance::Opaque || state.native_views.shown
+}
+
+/// Makes the layer transparent while the scene shows a native view. Each
+/// renderer makes the layer transparent through its transparency.
+pub(super) fn update_layer_transparency(state: &mut MacWindowState, scene: &Scene) {
+    let shown = !scene.native_views.is_empty();
+    if state.native_views.shown == shown {
+        return;
+    }
+    state.native_views.shown = shown;
+    let transparent = layer_transparent(state);
+    state.renderer.update_transparency(transparent);
 }
 
 /// Shows the scene's native view background behind the window's content.

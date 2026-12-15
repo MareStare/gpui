@@ -30,6 +30,7 @@ dunce.workspace = true
 futures.workspace = true
 gpui.workspace = true
 gpui_renderer_d3d11 = { workspace = true, optional = true }
+gpui_renderer_wgpu.workspace = true
 gpui_util.workspace = true
 image.workspace = true
 itertools.workspace = true

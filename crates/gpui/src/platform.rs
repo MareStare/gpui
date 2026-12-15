@@ -1566,6 +1566,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
+    /// Whether the renderer of the window draws custom surfaces.
+    fn draws_custom_surfaces(&self) -> bool {
+        false
+    }
+
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
     // Mobile platform methods.
@@ -1634,6 +1639,11 @@ pub trait PlatformHeadlessRenderer {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Result<RgbaImage>;
+
+    /// Whether the renderer draws the custom surfaces of a scene.
+    fn draws_custom_surfaces(&self) -> bool {
+        false
+    }
 
     /// Render a scene to an offscreen target without reading the result back.
     ///

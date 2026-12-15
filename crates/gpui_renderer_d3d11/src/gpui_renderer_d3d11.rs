@@ -11,6 +11,7 @@ use std::sync::{
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use windows::Win32::Foundation::HWND;
 
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
@@ -28,19 +29,34 @@ pub struct FontRenderingParams {
 /// Shared D3D11 devices for windows in one graphics session.
 #[derive(Clone)]
 pub struct D3D11Session {
-    devices: DirectXDevices,
+    /// The devices of the windows. The first renderer creates them, so a session
+    /// whose windows draw with another renderer creates no device. The snapshots
+    /// of a session share them.
+    devices: Arc<Mutex<Option<DirectXDevices>>>,
     disable_direct_composition: bool,
     invalidate_devices: Arc<AtomicBool>,
 }
 
 impl D3D11Session {
-    /// Creates the device set shared by the windows of a platform instance.
+    /// Creates the session of the windows of a platform instance. It creates no
+    /// device.
     pub fn new(disable_direct_composition: bool) -> Result<Self> {
         Ok(Self {
-            devices: DirectXDevices::new().context("Creating DirectX devices")?,
+            devices: Arc::default(),
             disable_direct_composition,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// The devices of the session. It creates them when there are none yet.
+    fn devices(&self) -> Result<DirectXDevices> {
+        let mut devices = self.devices.lock();
+        if let Some(devices) = &*devices {
+            return Ok(devices.clone());
+        }
+        let created = DirectXDevices::new().context("Creating DirectX devices")?;
+        *devices = Some(created.clone());
+        Ok(created)
     }
 
     /// Whether windows need a DirectComposition presentation target.
@@ -56,7 +72,7 @@ impl D3D11Session {
     ) -> Result<D3D11Renderer> {
         D3D11Renderer::new(
             hwnd,
-            &self.devices,
+            &self.devices()?,
             self.disable_direct_composition,
             font_params,
             self.invalidate_devices.clone(),
@@ -66,7 +82,7 @@ impl D3D11Session {
 
     /// Rebuilds one window's resources using the recovered session's devices.
     pub fn recover_renderer(&self, renderer: &mut D3D11Renderer) -> Result<()> {
-        renderer.handle_device_lost(&self.devices)
+        renderer.handle_device_lost(&self.devices()?)
     }
 
     /// True for snapshots of the same session, including after device replacement.
@@ -75,14 +91,23 @@ impl D3D11Session {
     }
 
     /// Returns a check for the frame thread. On device loss the callback receives
-    /// the replacement session snapshot to install before drawing again.
+    /// the replacement session snapshot to install before drawing again. It checks
+    /// nothing while the session has no devices.
     pub fn device_monitor(
         &self,
         on_recovered: impl Fn(&D3D11Session) + Send + 'static,
     ) -> impl FnMut() -> Result<()> + Send + 'static {
-        let mut graphics = self.clone();
+        let graphics = self.clone();
         move || {
-            let device_lost = unsafe { graphics.devices.device.GetDeviceRemovedReason() };
+            let Some(device) = graphics
+                .devices
+                .lock()
+                .as_ref()
+                .map(|devices| devices.device.clone())
+            else {
+                return Ok(());
+            };
+            let device_lost = unsafe { device.GetDeviceRemovedReason() };
             if let Err(error) = device_lost {
                 log::error!("DirectX device lost detected: {error:?}");
             } else if !graphics.invalidate_devices.swap(false, Ordering::Acquire) {
@@ -91,14 +116,33 @@ impl D3D11Session {
 
             // Recreating the device too soon after loss can leave windows blank.
             std::thread::sleep(Duration::from_millis(350));
-            graphics.devices = try_to_recover_from_device_lost(|| {
+            let devices = try_to_recover_from_device_lost(|| {
                 DirectXDevices::new()
                     .context("Failed to recreate new DirectX devices after device lost")
             })?;
+            *graphics.devices.lock() = Some(devices);
             log::info!("DirectX devices successfully recreated.");
 
             on_recovered(&graphics);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::D3D11Session;
+
+    #[test]
+    fn a_session_creates_its_devices_for_its_first_renderer() {
+        let session = D3D11Session::new(false).unwrap();
+        let mut monitor = session.device_monitor(|_| panic!("the session recovered"));
+        monitor().unwrap();
+        assert!(session.devices.lock().is_none());
+
+        session.devices().unwrap();
+        let snapshot = session.clone();
+        assert!(snapshot.devices.lock().is_some());
+        monitor().unwrap();
     }
 }

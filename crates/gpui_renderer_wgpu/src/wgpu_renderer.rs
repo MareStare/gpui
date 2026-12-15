@@ -104,6 +104,19 @@ struct SurfaceParams {
     content_mask: PodBounds,
 }
 
+/// The instances of the native views of the scene. A native view uses the bounds and
+/// the content mask of a surface.
+fn native_view_instances(scene: &Scene) -> Vec<SurfaceParams> {
+    scene
+        .native_views
+        .iter()
+        .map(|native_view| SurfaceParams {
+            bounds: native_view.bounds.into(),
+            content_mask: native_view.content_mask.bounds.into(),
+        })
+        .collect()
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GammaParams {
@@ -112,6 +125,15 @@ struct GammaParams {
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
     _pad: u32,
+}
+
+/// How text glyphs blend with the background. A platform that has system text
+/// settings passes them, so that text looks the same as in its native renderer.
+#[derive(Clone, Copy, Debug)]
+pub struct TextContrast {
+    pub gamma: f32,
+    pub grayscale_enhanced_contrast: f32,
+    pub subpixel_enhanced_contrast: f32,
 }
 
 pub struct WgpuSurfaceConfig {
@@ -135,6 +157,7 @@ struct WgpuPipelines {
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
+    native_views: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
@@ -227,6 +250,7 @@ struct InstanceBindings {
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
+    native_views: InstanceBinding,
 }
 
 struct WgpuBindGroupLayouts {
@@ -318,6 +342,7 @@ pub struct WgpuRenderer {
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
     max_texture_size: u32,
     is_bgr: bool,
+    text_contrast: Option<TextContrast>,
     failed_frame_count: u32,
     device_errors: Arc<DeviceErrorState>,
     observed_error_generation: u64,
@@ -359,23 +384,57 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        let window_handle = window
-            .window_handle()
-            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
+        Self::new_from_source(
+            gpu_context,
+            &WindowSource(window),
+            config,
+            wgpu::SurfaceColorSpace::Auto,
+            compositor_gpu,
+        )
+    }
 
+    /// Creates a renderer that draws to a `CAMetalLayer`, e.g. the backing layer of
+    /// an AppKit view.
+    ///
+    /// # Safety
+    /// `layer` must point to a `CAMetalLayer`. The surfaces of the renderer retain it.
+    #[cfg(target_vendor = "apple")]
+    pub unsafe fn new_from_metal_layer(
+        gpu_context: GpuContext,
+        layer: std::ptr::NonNull<std::ffi::c_void>,
+        config: WgpuSurfaceConfig,
+        color_space: wgpu::SurfaceColorSpace,
+    ) -> anyhow::Result<Self> {
+        Self::new_from_source(
+            gpu_context,
+            &MetalLayerSource(layer),
+            config,
+            color_space,
+            None,
+        )
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn new_from_source(
+        gpu_context: GpuContext,
+        source: &impl SurfaceSource,
+        config: WgpuSurfaceConfig,
+        color_space: wgpu::SurfaceColorSpace,
+        compositor_gpu: Option<CompositorGpuHint>,
+    ) -> anyhow::Result<Self> {
         // The surface must come from the instance of the context that draws to it,
         // otherwise wgpu panics.
         let mut ctx_ref = gpu_context.borrow_mut();
         let surface_configured = ctx_ref.is_none();
         let (context, surface) = match ctx_ref.as_mut() {
             Some(context) => {
-                let surface = create_surface(&context.instance, window_handle.as_raw())?;
+                let surface = source.create_surface(&context.instance)?;
                 context.check_compatible_with_surface(&surface)?;
                 (context, surface)
             }
             None => {
                 let (context, surface) =
-                    create_context_and_surface(window, compositor_gpu, &config, false)?;
+                    create_context_and_surface(source, compositor_gpu, &config, false)?;
                 (ctx_ref.insert(context), surface)
             }
         };
@@ -387,6 +446,7 @@ impl WgpuRenderer {
             context,
             surface,
             config,
+            color_space,
             surface_configured,
             compositor_gpu,
             atlas,
@@ -414,16 +474,26 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
     ) -> anyhow::Result<Self> {
         let atlas = Arc::new(WgpuAtlas::from_context(context));
-        Self::new_internal(None, context, surface, config, false, None, atlas)
+        Self::new_internal(
+            None,
+            context,
+            surface,
+            config,
+            wgpu::SurfaceColorSpace::Auto,
+            false,
+            None,
+            atlas,
+        )
     }
 
-    /// Returns the surface configuration for `config`, along with the transparent and
-    /// opaque alpha modes that the surface supports.
+    /// Returns the surface configuration for `config` and `color_space`, along with the
+    /// transparent and opaque alpha modes that the surface supports.
     pub(crate) fn surface_configuration(
         surface: &wgpu::Surface<'_>,
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
         config: &WgpuSurfaceConfig,
+        color_space: wgpu::SurfaceColorSpace,
     ) -> anyhow::Result<(
         wgpu::SurfaceConfiguration,
         wgpu::CompositeAlphaMode,
@@ -468,10 +538,16 @@ impl WgpuRenderer {
                     })
             };
 
-        let transparent_alpha_mode = pick_alpha_mode(&[
-            wgpu::CompositeAlphaMode::PreMultiplied,
-            wgpu::CompositeAlphaMode::Inherit,
-        ])?;
+        // Metal offers no `PreMultiplied`. A `CAMetalLayer` composites premultiplied
+        // colors, also in the `PostMultiplied` mode.
+        let transparent_alpha_mode = if adapter.get_info().backend == wgpu::Backend::Metal {
+            pick_alpha_mode(&[wgpu::CompositeAlphaMode::PostMultiplied])?
+        } else {
+            pick_alpha_mode(&[
+                wgpu::CompositeAlphaMode::PreMultiplied,
+                wgpu::CompositeAlphaMode::Inherit,
+            ])?
+        };
 
         let opaque_alpha_mode = pick_alpha_mode(&[
             wgpu::CompositeAlphaMode::Opaque,
@@ -502,7 +578,7 @@ impl WgpuRenderer {
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
-            color_space: wgpu::SurfaceColorSpace::Auto,
+            color_space,
             width: clamped_width.max(1),
             height: clamped_height.max(1),
             present_mode: config
@@ -522,15 +598,23 @@ impl WgpuRenderer {
         context: &WgpuContext,
         surface: wgpu::Surface<'static>,
         config: WgpuSurfaceConfig,
+        color_space: wgpu::SurfaceColorSpace,
         surface_configured: bool,
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Arc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
-            Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
+            Self::surface_configuration(
+                &surface,
+                &context.adapter,
+                &context.device,
+                &config,
+                color_space,
+            )?;
         // Adapter selection configures the surface with this same configuration when it
-        // creates the context, so only configure it here when that did not happen.
-        if !surface_configured {
+        // creates the context, except for the default color space that it always uses.
+        // Configure it here in the other cases.
+        if !surface_configured || color_space != wgpu::SurfaceColorSpace::Auto {
             surface.configure(&context.device, &surface_config);
         }
 
@@ -549,6 +633,7 @@ impl WgpuRenderer {
             opaque_alpha_mode,
             max_texture_size,
             is_bgr: false,
+            text_contrast: None,
             failed_frame_count: 0,
             device_errors: Arc::clone(context.errors()),
             observed_error_generation: 0,
@@ -985,6 +1070,10 @@ impl WgpuRendererCore {
                 texture_layout: Some(&layouts.texture),
                 ..desc("poly_sprites", "vs_poly_sprite", "fs_poly_sprite")
             });
+            let native_views = spawn(PipelineDesc {
+                blend: None,
+                ..desc("native_views", "vs_native_view", "fs_native_view")
+            });
             let surfaces = spawn(PipelineDesc {
                 data_layout: &layouts.surfaces,
                 ..desc("surfaces", "vs_surface", "fs_surface")
@@ -1000,6 +1089,7 @@ impl WgpuRendererCore {
                 mono_sprites: join(mono_sprites),
                 subpixel_sprites: subpixel_sprites.map(join),
                 poly_sprites: join(poly_sprites),
+                native_views: join(native_views),
                 surfaces: join(surfaces),
                 premultiplied_alpha,
             }
@@ -1039,6 +1129,13 @@ impl WgpuRenderer {
         self.is_bgr = is_bgr;
         if let Some(core) = self.core_mut() {
             core.is_bgr = is_bgr;
+        }
+    }
+
+    pub fn set_text_contrast(&mut self, contrast: TextContrast) {
+        self.text_contrast = Some(contrast);
+        if let Some(core) = self.core_mut() {
+            core.rendering_params.set_text_contrast(contrast);
         }
     }
 
@@ -1582,8 +1679,12 @@ impl WgpuRendererCore {
                             queries.as_deref_mut(),
                         );
                     }
-                    // Native views are only composited by the Metal renderer.
-                    PrimitiveBatch::NativeViews(_) => {}
+                    PrimitiveBatch::NativeViews(range) => self.draw_instances(
+                        &instance_bindings.native_views,
+                        &self.resources().pipelines.native_views,
+                        instance_range(range),
+                        &mut pass,
+                    ),
                 }
             }
             end_main_pass(pass, queries);
@@ -1667,6 +1768,11 @@ impl WgpuRendererCore {
                 "polychrome_sprites_bind_group",
                 instance_offset,
                 &scene.polychrome_sprites,
+            )?,
+            native_views: self.write_instance_binding(
+                "native_views_bind_group",
+                instance_offset,
+                &native_view_instances(scene),
             )?,
         })
     }
@@ -2221,10 +2327,7 @@ impl WgpuRenderer {
             .as_ref()
             .is_none_or(|ctx| ctx.device_lost());
 
-        let window_handle = window
-            .window_handle()
-            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
-
+        let source = WindowSource(window);
         let config = WgpuSurfaceConfig {
             size: gpui::Size {
                 width: gpui::DevicePixels(self.surface_config.width as i32),
@@ -2248,13 +2351,13 @@ impl WgpuRenderer {
             std::thread::sleep(std::time::Duration::from_millis(350));
 
             let (new_context, surface) =
-                create_context_and_surface(window, self.compositor_gpu, &config, true)?;
+                create_context_and_surface(&source, self.compositor_gpu, &config, true)?;
             *gpu_context.borrow_mut() = Some(new_context);
             surface
         } else {
             let ctx_ref = gpu_context.borrow();
             let instance = &ctx_ref.as_ref().unwrap().instance;
-            create_surface(instance, window_handle.as_raw())?
+            source.create_surface(instance)?
         };
 
         let gpu_context = Rc::clone(gpu_context);
@@ -2265,16 +2368,21 @@ impl WgpuRenderer {
         self.atlas.handle_device_lost(context);
 
         let is_bgr = self.is_bgr;
+        let text_contrast = self.text_contrast;
         *self = Self::new_internal(
             Some(gpu_context.clone()),
             context,
             surface,
             config,
+            self.surface_config.color_space,
             needs_new_context,
             self.compositor_gpu,
             self.atlas.clone(),
         )?;
         self.set_subpixel_layout(is_bgr);
+        if let Some(contrast) = text_contrast {
+            self.set_text_contrast(contrast);
+        }
 
         log::info!("GPU recovery complete");
         Ok(())
@@ -2796,6 +2904,10 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         self.read_image()
     }
 
+    fn draws_custom_surfaces(&self) -> bool {
+        true
+    }
+
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
         self.render(scene, size, true)
     }
@@ -2831,27 +2943,68 @@ fn instance_range(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
 }
 
+/// A native target that the renderer makes surfaces for.
 #[cfg(not(target_family = "wasm"))]
-/// Creates the context on the first group of backends with an adapter that can draw
-/// to the window.
+trait SurfaceSource {
+    /// The display handle for the instances that draw to the target.
+    fn display(&self) -> Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>;
+
+    fn create_surface(&self, instance: &wgpu::Instance) -> anyhow::Result<wgpu::Surface<'static>>;
+}
+
 #[cfg(not(target_family = "wasm"))]
-fn create_context_and_surface<W>(
-    window: &W,
-    compositor_gpu: Option<CompositorGpuHint>,
-    config: &WgpuSurfaceConfig,
-    reject_software: bool,
-) -> anyhow::Result<(WgpuContext, wgpu::Surface<'static>)>
+struct WindowSource<'a, W>(&'a W);
+
+#[cfg(not(target_family = "wasm"))]
+impl<W> SurfaceSource for WindowSource<'_, W>
 where
     W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
 {
-    let raw_window_handle = window
-        .window_handle()
-        .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?
-        .as_raw();
+    fn display(&self) -> Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>> {
+        Some(Box::new(self.0.clone()))
+    }
+
+    fn create_surface(&self, instance: &wgpu::Instance) -> anyhow::Result<wgpu::Surface<'static>> {
+        let window_handle = self
+            .0
+            .window_handle()
+            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
+        create_surface(instance, window_handle.as_raw())
+    }
+}
+
+/// A `CAMetalLayer`. Each surface retains it.
+#[cfg(target_vendor = "apple")]
+struct MetalLayerSource(std::ptr::NonNull<std::ffi::c_void>);
+
+#[cfg(target_vendor = "apple")]
+impl SurfaceSource for MetalLayerSource {
+    fn display(&self) -> Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>> {
+        // A Metal surface needs no display handle.
+        None
+    }
+
+    fn create_surface(&self, instance: &wgpu::Instance) -> anyhow::Result<wgpu::Surface<'static>> {
+        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(self.0.as_ptr());
+        // SAFETY: the caller of `WgpuRenderer::new_from_metal_layer` gives a `CAMetalLayer`.
+        unsafe { instance.create_surface_unsafe(target) }
+            .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))
+    }
+}
+
+/// Creates the context on the first group of backends with an adapter that can draw
+/// to the window.
+#[cfg(not(target_family = "wasm"))]
+fn create_context_and_surface(
+    source: &impl SurfaceSource,
+    compositor_gpu: Option<CompositorGpuHint>,
+    config: &WgpuSurfaceConfig,
+    reject_software: bool,
+) -> anyhow::Result<(WgpuContext, wgpu::Surface<'static>)> {
     let mut last_error = None;
     for backends in WgpuContext::backend_groups() {
-        let instance = WgpuContext::instance(Some(Box::new(window.clone())), backends);
-        let created = create_surface(&instance, raw_window_handle).and_then(|surface| {
+        let instance = WgpuContext::instance(source.display(), backends);
+        let created = source.create_surface(&instance).and_then(|surface| {
             let context =
                 WgpuContext::new(instance, &surface, config, compositor_gpu, reject_software)?;
             Ok((context, surface))
@@ -2920,6 +3073,12 @@ impl RenderingParameters {
             grayscale_enhanced_contrast,
             subpixel_enhanced_contrast,
         }
+    }
+
+    fn set_text_contrast(&mut self, contrast: TextContrast) {
+        self.gamma_ratios = get_gamma_correction_ratios(contrast.gamma);
+        self.grayscale_enhanced_contrast = contrast.grayscale_enhanced_contrast;
+        self.subpixel_enhanced_contrast = contrast.subpixel_enhanced_contrast;
     }
 }
 
@@ -3002,6 +3161,39 @@ mod tests {
         assert_pixel(&image, 24, 16, RED);
         assert_pixel(&image, 40, 16, BLUE);
         assert_pixel(&image, 56, 16, BLUE);
+        Ok(())
+    }
+
+    /// A native view erases what the scene drew beneath it, and what the scene draws
+    /// after it covers it.
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn a_native_view_erases_what_is_beneath_it() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let view_bounds = Bounds {
+            origin: gpui::point(ScaledPixels(4.), ScaledPixels(4.)),
+            size: gpui::size(ScaledPixels(8.), ScaledPixels(8.)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 16.0, 16.0, gpui::red()));
+        scene.insert_primitive(gpui::PaintNativeView {
+            order: 0,
+            id: gpui::NativeViewId::for_test(1),
+            hitbox_id: gpui::HitboxId::placeholder(),
+            bounds: view_bounds,
+            content_mask: ContentMask {
+                bounds: view_bounds,
+            },
+            background: Hsla::default(),
+        });
+        scene.insert_primitive(solid_quad(8.0, 8.0, 8.0, 8.0, gpui::blue()));
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(16, 16))?;
+        assert_pixel(&image, 2, 2, RED);
+        assert_pixel(&image, 6, 6, [0, 0, 0, 0]);
+        assert_pixel(&image, 10, 10, BLUE);
+        assert_pixel(&image, 14, 2, RED);
         Ok(())
     }
 
@@ -3226,6 +3418,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
+        assert_eq!(std::mem::size_of::<SurfaceParams>(), 8 * 4);
     }
 
     #[test]

@@ -1525,6 +1525,23 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     return blend_color(color, input.opacity * saturate(0.5 - distance));
 }
 
+// --- native views --- //
+
+// A native view uses the bounds and the content mask of a surface.
+@vertex
+fn vs_native_view(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> @builtin(position) vec4<f32> {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let native_view = load_native_view(instance_id);
+    let clipped = clip_to_mask(unit_vertex, native_view.bounds, native_view.content_mask);
+    return to_device_position_impl(clipped.position);
+}
+
+// The pipeline does not blend, so this erases what was drawn beneath the view.
+@fragment
+fn fs_native_view() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+
 // --- surfaces --- //
 
 struct SurfaceParams {

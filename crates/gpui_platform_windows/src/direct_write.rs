@@ -27,18 +27,18 @@ use gpui::*;
 mod font_match;
 
 pub(crate) struct FontRenderingParams {
+    pub(crate) gamma: f32,
     gamma_ratios: [f32; 4],
-    grayscale_enhanced_contrast: f32,
-    #[cfg(feature = "d3d11")]
-    subpixel_enhanced_contrast: f32,
-    #[cfg(feature = "d3d11")]
-    is_bgr: bool,
+    pub(crate) grayscale_enhanced_contrast: f32,
+    pub(crate) subpixel_enhanced_contrast: f32,
+    pub(crate) is_bgr: bool,
 }
 
 #[cfg(feature = "d3d11")]
 impl From<&FontRenderingParams> for gpui_renderer_d3d11::FontRenderingParams {
     fn from(params: &FontRenderingParams) -> Self {
         let FontRenderingParams {
+            gamma: _,
             gamma_ratios,
             grayscale_enhanced_contrast,
             subpixel_enhanced_contrast,
@@ -61,11 +61,10 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
         let params: IDWriteRenderingParams1 =
             factory.CreateRenderingParams().unwrap().cast().unwrap();
         FontRenderingParams {
+            gamma: params.GetGamma(),
             gamma_ratios: gpui::get_gamma_correction_ratios(params.GetGamma()),
             grayscale_enhanced_contrast: params.GetGrayscaleEnhancedContrast(),
-            #[cfg(feature = "d3d11")]
             subpixel_enhanced_contrast: params.GetEnhancedContrast(),
-            #[cfg(feature = "d3d11")]
             is_bgr: params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
         }
     })
@@ -1096,22 +1095,7 @@ impl DirectWriteState {
             )?;
         }
 
-        // The output buffer expects RGBA data, so pad the alpha channel with zeros.
-        for pixel_ix in (0..pixel_count).rev() {
-            let src = pixel_ix * 3;
-            let dst = pixel_ix * 4;
-            (
-                bitmap_data[dst],
-                bitmap_data[dst + 1],
-                bitmap_data[dst + 2],
-                bitmap_data[dst + 3],
-            ) = (
-                bitmap_data[src],
-                bitmap_data[src + 1],
-                bitmap_data[src + 2],
-                0,
-            );
-        }
+        rgb_to_bgra(&mut bitmap_data);
 
         Ok(bitmap_data)
     }
@@ -1987,9 +1971,21 @@ fn is_line_separator(character: char) -> bool {
     matches!(character, '\u{2028}' | '\u{2029}')
 }
 
+/// Expands DirectWrite's RGB pixels at the start of `data` in place to the BGRA pixels of the color
+/// atlases, with zero alpha.
+fn rgb_to_bgra(data: &mut [u8]) {
+    let pixel_count = data.len() / 4;
+    for pixel_ix in (0..pixel_count).rev() {
+        let src = pixel_ix * 3;
+        let dst = pixel_ix * 4;
+        (data[dst], data[dst + 1], data[dst + 2], data[dst + 3]) =
+            (data[src + 2], data[src + 1], data[src], 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::DirectWriteTextSystem;
+    use super::{DirectWriteTextSystem, rgb_to_bgra};
     use crate::direct_write::{StringIndexConverter, glyph_utf16_start_indices};
     use anyhow::Result;
     use gpui::{
@@ -2362,6 +2358,13 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn rgb_to_bgra_reorders_and_pads() {
+        let mut data = vec![1, 2, 3, 4, 5, 6, 0, 0];
+        rgb_to_bgra(&mut data);
+        assert_eq!(data, [3, 2, 1, 0, 6, 5, 4, 0]);
     }
 
     #[test]

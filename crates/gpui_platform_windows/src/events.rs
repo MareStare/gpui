@@ -352,6 +352,12 @@ impl WindowsWindowInner {
         // Windows also destroys owned windows when their owner is destroyed.
         self.unregister();
         self.set_pointer_lock(None);
+        // The surface of the wgpu renderer must go before the window.
+        if let crate::renderer::WindowRenderer::Wgpu(renderer) =
+            &mut *self.state.renderer.borrow_mut()
+        {
+            renderer.destroy();
+        }
         let callback = { self.state.callbacks.close.take() };
         // Re-enable parent window if this was a modal dialog
         if let Some(parent_hwnd) = self.parent_hwnd {
@@ -1387,7 +1393,12 @@ impl WindowsWindowInner {
         let graphics = lparam.0 as *const GraphicsSession;
         // The sender keeps the graphics handle alive for the synchronous message.
         let graphics = unsafe { &*graphics };
-        if let Err(err) = graphics.recover_renderer(&mut self.state.renderer.borrow_mut()) {
+        if let Err(err) = self
+            .state
+            .renderer
+            .borrow_mut()
+            .handle_device_lost(graphics)
+        {
             panic!("Device lost: {err}");
         }
         // Make sure the first `draw_window` after recovery (whether it comes

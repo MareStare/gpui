@@ -6793,6 +6793,12 @@ impl Window {
         self.insert_surface(bounds, crate::SurfaceContent::ImageBuffer(image_buffer));
     }
 
+    /// Whether the renderer of the window draws the surfaces of
+    /// [`Self::paint_custom_surface`]. Other renderers skip them.
+    pub fn draws_custom_surfaces(&self) -> bool {
+        self.platform_window.draws_custom_surfaces()
+    }
+
     /// Paints a custom surface into the scene for the next frame at the
     /// current z-index. The renderer hands `content` to the code that
     /// painted it, with `bounds` in device pixels.

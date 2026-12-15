@@ -1111,7 +1111,12 @@ impl MacWindow {
         marker: MainThreadMarker,
     ) -> Result<Self> {
         autoreleasepool(|_| unsafe {
-            let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
+            let renderer = renderer::new_renderer(
+                renderer_context,
+                bounds.size.map(|pixels| pixels.as_f32()),
+                false,
+                use_display_p3,
+            )?;
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
             if allows_automatic_window_tabbing {
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::YES];
@@ -2092,7 +2097,8 @@ impl PlatformWindow for MacWindow {
         this.background_appearance = background_appearance;
 
         let opaque = background_appearance == WindowBackgroundAppearance::Opaque;
-        this.renderer.update_transparency(!opaque);
+        let transparent = native_views::layer_transparent(&this);
+        this.renderer.update_transparency(transparent);
 
         unsafe {
             let _: () = msg_send![this.native_window, setOpaque: opaque.to_objc()];
@@ -2401,6 +2407,7 @@ impl PlatformWindow for MacWindow {
         let mut this = self.0.lock();
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
+        native_views::update_layer_transparency(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
         if this.is_on_screen() || !this.presented {
             this.needs_present = false;
@@ -2524,6 +2531,10 @@ impl PlatformWindow for MacWindow {
                 "cached_visible": state.cursor_visible.load(Ordering::Relaxed),
             },
         })
+    }
+
+    fn draws_custom_surfaces(&self) -> bool {
+        self.0.lock().renderer.draws_custom_surfaces()
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
