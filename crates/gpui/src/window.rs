@@ -1068,6 +1068,9 @@ pub(crate) struct Frame {
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
     pub(crate) painted_images: Vec<RenderImageParams>,
+    /// The count of the one-shot animations and springs that the frame draws
+    /// before their end.
+    pub(crate) animations: usize,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1087,6 +1090,7 @@ pub(crate) struct PrepaintStateIndex {
     dispatch_tree_index: usize,
     accessed_element_states_index: usize,
     line_layout_index: LineLayoutIndex,
+    animations: usize,
 }
 
 #[derive(Clone, Default)]
@@ -1126,6 +1130,7 @@ impl Frame {
             tooltip_requests: Vec::new(),
             cursor_styles: Vec::new(),
             painted_images: Vec::new(),
+            animations: 0,
 
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: FxHashMap::default(),
@@ -1156,6 +1161,7 @@ impl Frame {
         self.deferred_draws.clear();
         self.tab_stops.clear();
         self.focus = None;
+        self.animations = 0;
 
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -3402,6 +3408,15 @@ impl Window {
         self.rendered_frame.scene.advance_animations(elapsed);
     }
 
+    /// Whether the last frame drew a one-shot animation or a spring before
+    /// its end. Such an animation draws more frames until it ends. A
+    /// repeating animation, and the repeating part of a chain, do not count.
+    /// A cached view that draws from its cache counts as it did when it last
+    /// rendered.
+    pub fn animating(&self) -> bool {
+        self.rendered_frame.animations > 0
+    }
+
     /// Runs all callbacks scheduled via [`Self::on_next_frame`], returning how many ran.
     ///
     /// Tests have no platform frame loop, so this simulates the delivery of the
@@ -4795,6 +4810,7 @@ impl Window {
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             line_layout_index: self.text_system.layout_index(),
+            animations: self.next_frame.animations,
         }
     }
 
@@ -4818,6 +4834,7 @@ impl Window {
         );
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
+        self.next_frame.animations += range.end.animations - range.start.animations;
 
         let reused_subtree = self.next_frame.dispatch_tree.reuse_subtree(
             range.start.dispatch_tree_index..range.end.dispatch_tree_index,
@@ -5086,6 +5103,7 @@ impl Window {
                 .accessed_element_states
                 .truncate(index.accessed_element_states_index);
             self.text_system.truncate_layouts(index.line_layout_index);
+            self.next_frame.animations = index.animations;
         }
         result
     }

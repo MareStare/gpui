@@ -371,6 +371,7 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
             let mut element = animator(element, state.spring.position).into_any_element();
 
             if !done {
+                window.next_frame.animations += 1;
                 window.request_animation_frame();
             }
 
@@ -493,6 +494,10 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
             let element = self.element.take().expect("should only be called once");
             let mut element = (self.animator)(element, animation_ix, delta).into_any_element();
 
+            // The animation that draws the next frame decides.
+            if !done && self.animations[state.animation_ix].oneshot {
+                window.next_frame.animations += 1;
+            }
             if let Some(next_step) = next_step {
                 state.render_at(next_step, window, cx);
             } else if !done {
@@ -608,8 +613,9 @@ mod tests {
     use std::{cell::RefCell, rc::Rc, time::Duration};
 
     use crate::{
-        Animation, Context, InteractiveElement, Pixels, Render, SpringAnimation, SpringConfig,
-        TestAppContext, WindowHandle, div, prelude::*, px, size,
+        Animation, Context, Entity, InteractiveElement, Pixels, Render, SpringAnimation,
+        SpringConfig, StyleRefinement, TestAppContext, WindowHandle, canvas, div, prelude::*, px,
+        size,
     };
 
     use super::*;
@@ -674,6 +680,97 @@ mod tests {
         }
     }
 
+    /// A one-shot animation beside a repeating one.
+    struct OneShotTestView;
+
+    impl Render for OneShotTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(div().with_animation(
+                    "one-shot-animation",
+                    Animation::new(Duration::from_secs(1)),
+                    |this, _| this,
+                ))
+                .child(div().with_animation(
+                    "repeating-animation",
+                    Animation::new(Duration::from_secs(1)).repeat(),
+                    |this, _| this,
+                ))
+        }
+    }
+
+    /// A one-shot intro that a repeating animation follows.
+    struct IntroTestView;
+
+    impl Render for IntroTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(div().with_animations(
+                "intro-animation",
+                vec![
+                    Animation::new(Duration::from_secs(1)),
+                    Animation::new(Duration::from_secs(1)).repeat(),
+                ],
+                |this, _, _| this,
+            ))
+        }
+    }
+
+    /// A cached view with a one-shot animation at a low frame rate, in a
+    /// view that draws on its own.
+    struct CachedOneShotTestView {
+        child: Entity<ThrottledOneShotView>,
+    }
+
+    impl Render for CachedOneShotTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                self.child
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    struct ThrottledOneShotView;
+
+    impl Render for ThrottledOneShotView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().with_animation(
+                "throttled-one-shot-animation",
+                Animation::new(Duration::from_secs(1)).with_max_fps(2.0),
+                |this, _| this,
+            )
+        }
+    }
+
+    /// A one-shot animation that a failed transaction draws and drops.
+    struct DroppedOneShotTestView;
+
+    impl Render for DroppedOneShotTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            canvas(
+                |bounds, window, cx| {
+                    window
+                        .transact(|window| {
+                            div()
+                                .with_animation(
+                                    "dropped-one-shot-animation",
+                                    Animation::new(Duration::from_secs(1)),
+                                    |this, _| this,
+                                )
+                                .into_any_element()
+                                .prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                            Err::<(), ()>(())
+                        })
+                        .ok();
+                },
+                |_, _, _, _| {},
+            )
+            .size_full()
+        }
+    }
+
     impl Render for AnimationTestView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let rendered_deltas = self.rendered_deltas.clone();
@@ -712,6 +809,12 @@ mod tests {
         });
         cx.run_until_parked();
         (rendered_deltas, window)
+    }
+
+    fn animating<V: 'static>(window: &WindowHandle<V>, cx: &mut TestAppContext) -> bool {
+        window
+            .update(cx, |_, window, _| window.animating())
+            .unwrap()
     }
 
     fn simulate_next_frame<V: Render>(window: &WindowHandle<V>, cx: &mut TestAppContext) -> usize {
@@ -771,6 +874,7 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(*rendered_values.borrow(), vec![px(0.0)]);
+        assert!(!animating(&window, cx), "a spring at rest is no animation");
 
         window
             .update(cx, |view, _, cx| {
@@ -779,6 +883,10 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
+        assert!(
+            animating(&window, cx),
+            "a moving spring is an animation of the frame"
+        );
 
         cx.executor().advance_clock(Duration::from_millis(50));
         assert!(simulate_next_frame(&window, cx) > 0);
@@ -1170,6 +1278,68 @@ mod tests {
             .advance_clock(Duration::from_secs(300 * 24 * 60 * 60) + Duration::from_millis(500));
         simulate_next_frame(&window, cx);
         assert_eq!(*first_deltas.borrow().last().unwrap(), 0.25);
+    }
+
+    #[gpui::test]
+    fn test_a_frame_is_animating_during_a_one_shot_intro(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(100.), px(100.)), |_, _| IntroTestView);
+        cx.run_until_parked();
+        assert!(animating(&window, cx));
+
+        cx.executor().advance_clock(Duration::from_millis(1100));
+        simulate_next_frame(&window, cx);
+        assert!(
+            !animating(&window, cx),
+            "the repeat after the intro does not count"
+        );
+    }
+
+    #[gpui::test]
+    fn test_a_cached_view_keeps_its_one_shot_animation_animating(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(100.), px(100.)), |_, cx| CachedOneShotTestView {
+            child: cx.new(|_| ThrottledOneShotView),
+        });
+        cx.run_until_parked();
+        assert!(animating(&window, cx));
+
+        // The outer view draws again before the timer of the frame rate
+        // fires. The cached view draws from its cache.
+        cx.executor().advance_clock(Duration::from_millis(100));
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        assert!(animating(&window, cx));
+
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        simulate_next_frame(&window, cx);
+        assert!(!animating(&window, cx));
+    }
+
+    #[gpui::test]
+    fn test_a_frame_is_animating_until_its_one_shot_animations_end(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(100.), px(100.)), |_, _| OneShotTestView);
+        cx.run_until_parked();
+        assert!(animating(&window, cx));
+
+        cx.executor().advance_clock(Duration::from_millis(500));
+        simulate_next_frame(&window, cx);
+        assert!(animating(&window, cx));
+
+        cx.executor().advance_clock(Duration::from_millis(600));
+        simulate_next_frame(&window, cx);
+        assert!(!animating(&window, cx));
+        assert!(
+            simulate_next_frame(&window, cx) > 0,
+            "the repeating animation asks for frames"
+        );
+        assert!(!animating(&window, cx));
+    }
+
+    #[gpui::test]
+    fn test_a_failed_transaction_drops_its_one_shot_animations(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(100.), px(100.)), |_, _| DroppedOneShotTestView);
+        cx.run_until_parked();
+        assert!(!animating(&window, cx));
     }
 
     #[gpui::test]
