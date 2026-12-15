@@ -28,6 +28,10 @@ runtime_shaders = ["gpui_platform_macos/runtime_shaders", "gpui_platform_ios/run
 wayland = ["gpui_platform_linux/wayland"]
 x11 = ["gpui_platform_linux/x11"]
 
+[[test]]
+name = "shadow_edge"
+required-features = ["test-support"]
+
 [[bench]]
 name = "atlas_upload"
 harness = false
@@ -70,6 +74,7 @@ gpui.workspace = true
 [dev-dependencies]
 bench_metrics = { path = "../../crates/bench_metrics", package = "gpui_bench_metrics" }
 criterion.workspace = true
+image.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos.workspace = true
