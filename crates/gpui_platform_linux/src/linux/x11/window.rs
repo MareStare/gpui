@@ -264,8 +264,6 @@ pub struct X11WindowState {
     executor: ForegroundExecutor,
     atoms: XcbAtoms,
     x_root_window: xproto::Window,
-    x_screen_index: usize,
-    visual_id: u32,
     pub(crate) counter_id: sync::Counter,
     pub(crate) last_sync_counter: Option<sync::Int64>,
     bounds: Bounds<Pixels>,
@@ -813,7 +811,7 @@ impl X11WindowState {
                 size_hints.min_size =
                     Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
             }
-            size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
+            size_hints.max_size = max_texture_size.map(|size| (size as i32, size as i32));
             check_reply(
                 || {
                     format!(
@@ -856,8 +854,6 @@ impl X11WindowState {
                 executor,
                 display,
                 x_root_window: visual_set.root,
-                x_screen_index,
-                visual_id: visual.id,
                 bounds: bounds.to_pixels(scale_factor),
                 scale_factor,
                 renderer: Some(renderer),
@@ -1829,29 +1825,9 @@ impl PlatformWindow for X11Window {
             return;
         };
 
-        if renderer.device_lost() {
-            let raw_window = RawWindow {
-                connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                    &*self.0.xcb,
-                ) as *mut _,
-                screen_id: inner.x_screen_index,
-                window_id: self.0.x_window,
-                visual_id: inner.visual_id,
-            };
-            match renderer.recover(&raw_window) {
-                Ok(()) => {}
-                Err(err) => {
-                    log::warn!("GPU recovery failed, will retry on next frame: {err}");
-                }
-            }
-
-            inner.force_render_after_recovery = true;
-            return;
-        }
-
         renderer.draw(scene);
 
-        if renderer.needs_redraw() {
+        if renderer.take_force_render() {
             inner.force_render_after_recovery = true;
         }
     }
@@ -2027,6 +2003,10 @@ impl PlatformWindow for X11Window {
 
     fn draws_custom_surfaces(&self) -> bool {
         true
+    }
+
+    fn gpu_failure(&self) -> Option<gpui::GpuFailure> {
+        self.0.state.borrow().renderer.as_ref()?.gpu_failure()
     }
 
     fn play_system_bell(&self) {

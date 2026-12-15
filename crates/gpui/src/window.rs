@@ -12,11 +12,11 @@ use crate::{
     BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorImage,
     CursorRequest, CursorStyle, Decorations, DevicePixels, DispatchActionListener, DispatchNodeId,
     DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId,
-    Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference,
-    IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
-    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
-    MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash,
-    PenEvent, PinchEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    Global, GlobalElementId, GlyphId, GpuFailure, GpuSpecs, Hsla, ImageId, InputHandler,
+    InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke,
+    KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite,
+    MouseButton, MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintedPath, Path,
+    PathHash, PenEvent, PinchEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority, PromptButton,
     PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams,
     Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
@@ -8788,6 +8788,13 @@ impl Window {
     /// Currently returns None on Mac and Windows.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.platform_window.gpu_specs()
+    }
+
+    /// The GPU error that the renderer of the window could not recover from. The
+    /// window may then show nothing or old content. Read it in `render`: the
+    /// renderer asks for a new frame each time it drops its GPU caches.
+    pub fn gpu_failure(&self) -> Option<GpuFailure> {
+        self.platform_window.gpu_failure()
     }
 
     /// Perform titlebar double-click action.

@@ -67,7 +67,7 @@ pub struct WindowsWindowState {
     pub last_visibility: Cell<Option<WindowVisibility>>,
     pub direct_manipulation: DirectManipulationHandler,
 
-    pub(crate) renderer: RefCell<WindowRenderer>,
+    pub(crate) renderer: RefCell<Renderer>,
     /// Set when the next `draw_window` call must be treated as a forced
     /// render. Used after a GPU device-lost recovery, where the next frame
     /// must both re-enable drawing (via `mark_drawable`) and bypass the GPUI
@@ -147,7 +147,7 @@ impl WindowsWindowState {
         };
         let border_offset = WindowBorderOffset::default();
         let restore_from_minimized = None;
-        let renderer = WindowRenderer::new(hwnd, graphics, device_size)?;
+        let renderer = new_renderer(hwnd, graphics, device_size)?;
         let callbacks = Callbacks::default();
         let input_handler = None;
         let pending_surrogate = None;
@@ -972,6 +972,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.state.background_appearance.set(background_appearance);
+        self.state
+            .renderer
+            .borrow_mut()
+            .update_transparency(background_appearance != WindowBackgroundAppearance::Opaque);
         let hwnd = self.inner.hwnd;
         let build_number = self.inner.windows_build_number;
 
@@ -1128,6 +1132,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.state.renderer.borrow().gpu_specs().log_err()
+    }
+
+    fn gpu_failure(&self) -> Option<GpuFailure> {
+        self.state.renderer.borrow().gpu_failure()
     }
 
     fn draws_custom_surfaces(&self) -> bool {
@@ -1798,8 +1806,26 @@ fn is_cloaked(hwnd: HWND) -> bool {
 #[cfg(test)]
 mod tests {
     use super::ClickState;
-    use gpui::{DevicePixels, MouseButton, point};
+    use crate::test_window;
+    use gpui::{DevicePixels, MouseButton, WindowParams, point};
     use std::time::Duration;
+
+    /// The test thread ends after the window closed. The thread locals of wgpu can drop
+    /// before the GPU context then, and a drop of the context after them aborts.
+    #[test]
+    fn a_thread_ends_after_it_closed_a_wgpu_window() {
+        let params = WindowParams {
+            focus: false,
+            show: false,
+            ..test_window::params()
+        };
+        let (_platform, window) = test_window::open(params);
+        assert!(
+            window.draws_custom_surfaces(),
+            "the window does not use the wgpu renderer"
+        );
+        test_window::close(window);
+    }
 
     #[test]
     fn test_double_click_interval() {

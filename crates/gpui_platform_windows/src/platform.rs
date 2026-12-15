@@ -263,7 +263,7 @@ impl WindowsPlatform {
         // through the redirection surface of the window, such as NVIDIA Vulkan with
         // Mailbox on a display of the NVIDIA GPU. DirectComposition needs a window
         // with no redirection surface, so only the Direct3D 11 renderer uses it.
-        let disable_direct_composition = gpui_renderer_wgpu::wgpu_requested("dx11")
+        let disable_direct_composition = Renderer::wgpu_requested()
             || std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
                 .is_ok_and(|value| value == "true" || value == "1");
         let background_executor = BackgroundExecutor::new(dispatcher.clone());

@@ -1,14 +1,16 @@
+#[cfg(not(target_family = "wasm"))]
+use crate::device_retry::DeviceRetry;
+use crate::frame_failures::{FrameCheck, FrameFailures};
 use crate::wgpu_custom_surface::as_wgpu_surface;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext, WgpuSurfaceFrame};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuFailure, GpuSpecs, PaintedPath, PrimitiveBatch,
+    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use itertools::Itertools as _;
-use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
@@ -17,6 +19,16 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
+use std::time::Instant;
+
+mod text;
+mod window_gpu;
+
+pub use text::TextContrast;
+use text::TextRendering;
+use window_gpu::AlphaModes;
+use window_gpu::{WindowGpu, surface_extent, surface_size};
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -125,15 +137,6 @@ struct GammaParams {
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
     _pad: u32,
-}
-
-/// How text glyphs blend with the background. A platform that has system text
-/// settings passes them, so that text looks the same as in its native renderer.
-#[derive(Clone, Copy, Debug)]
-pub struct TextContrast {
-    pub gamma: f32,
-    pub grayscale_enhanced_contrast: f32,
-    pub subpixel_enhanced_contrast: f32,
 }
 
 pub struct WgpuSurfaceConfig {
@@ -279,6 +282,7 @@ enum InstanceData {
 /// GPU resources that must be dropped together during device recovery.
 struct WgpuResources {
     device: Arc<wgpu::Device>,
+    device_generation: u64,
     queue: Arc<wgpu::Queue>,
     pipelines: WgpuPipelines,
     bind_group_layouts: WgpuBindGroupLayouts,
@@ -302,29 +306,35 @@ struct WgpuRendererCore {
     max_instance_data_size: u64,
     instance_data_alignment: u64,
     uses_texture_instance_data: bool,
-    rendering_params: RenderingParameters,
-    is_bgr: bool,
     dual_source_blending: bool,
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
+
+    /// The errors of the device, which each renderer of the device shares.
+    errors: Arc<DeviceErrorState>,
+
+    /// The generation of `errors` that the renderer saw last.
+    observed_error_generation: u64,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
-/// device that owns `core`, so it cannot outlive it: there is no surface-only state.
+/// device that owns `gpu`, so it cannot outlive it: there is no surface-only state.
 enum RendererState {
     /// Frames can be drawn.
     Ready {
         surface: wgpu::Surface<'static>,
-        core: WgpuRendererCore,
+        gpu: WindowGpu,
     },
     /// The native surface is gone (Android `TerminateWindow`, browser context loss) but
     /// the device, pipelines, and atlas remain so `replace_surface` can resume without
     /// re-uploading cached textures.
-    Unconfigured { core: WgpuRendererCore },
-    /// Released by `destroy`, or dropped for a device recovery that has not succeeded yet.
+    Unconfigured { gpu: WindowGpu },
+    /// Dropped for a device recovery that has not succeeded yet.
+    Lost,
+    /// Released by `destroy`.
     Released,
 }
 
@@ -335,34 +345,40 @@ pub struct WgpuRenderer {
     /// Compositor GPU hint for adapter selection (unused on WASM).
     #[allow(dead_code)]
     compositor_gpu: Option<CompositorGpuHint>,
-    state: RendererState,
-    surface_config: wgpu::SurfaceConfiguration,
+
+    /// The surface that the window asks for. A recovery makes the surface of the new
+    /// device from it.
+    config: WgpuSurfaceConfig,
+    color_space: wgpu::SurfaceColorSpace,
+    text: TextRendering,
     atlas: Arc<WgpuAtlas>,
-    transparent_alpha_mode: wgpu::CompositeAlphaMode,
-    opaque_alpha_mode: wgpu::CompositeAlphaMode,
-    max_texture_size: u32,
-    is_bgr: bool,
-    text_contrast: Option<TextContrast>,
-    failed_frame_count: u32,
-    device_errors: Arc<DeviceErrorState>,
-    observed_error_generation: u64,
-    last_surface_error: Option<String>,
-    needs_redraw: bool,
+    state: RendererState,
+
+    /// The failed frames, also across the recoveries of the device.
+    frame_failures: FrameFailures,
+    last_frame_error: Option<String>,
+
+    /// The next frame must build the scene again, since the atlas is empty.
+    force_render: bool,
+
+    /// What the surfaces of the renderer come from. A recovery makes a surface from it.
+    #[cfg(not(target_family = "wasm"))]
+    source: Box<dyn SurfaceSource>,
+
+    #[cfg(not(target_family = "wasm"))]
+    device_retry: DeviceRetry,
 }
 
 impl WgpuRenderer {
-    fn core(&self) -> Option<&WgpuRendererCore> {
+    fn gpu(&self) -> Option<&WindowGpu> {
         match &self.state {
-            RendererState::Ready { core, .. } | RendererState::Unconfigured { core } => Some(core),
-            RendererState::Released => None,
+            RendererState::Ready { gpu, .. } | RendererState::Unconfigured { gpu } => Some(gpu),
+            RendererState::Lost | RendererState::Released => None,
         }
     }
 
-    fn core_mut(&mut self) -> Option<&mut WgpuRendererCore> {
-        match &mut self.state {
-            RendererState::Ready { core, .. } | RendererState::Unconfigured { core } => Some(core),
-            RendererState::Released => None,
-        }
+    fn core(&self) -> Option<&WgpuRendererCore> {
+        self.gpu().map(|gpu| &gpu.core)
     }
 
     /// Creates a new WgpuRenderer from raw window handles.
@@ -386,38 +402,17 @@ impl WgpuRenderer {
     {
         Self::new_from_source(
             gpu_context,
-            &WindowSource(window),
+            &WindowSource(window.clone()),
             config,
             wgpu::SurfaceColorSpace::Auto,
             compositor_gpu,
         )
     }
 
-    /// Creates a renderer that draws to a `CAMetalLayer`, e.g. the backing layer of
-    /// an AppKit view.
-    ///
-    /// # Safety
-    /// `layer` must point to a `CAMetalLayer`. The surfaces of the renderer retain it.
-    #[cfg(target_vendor = "apple")]
-    pub unsafe fn new_from_metal_layer(
-        gpu_context: GpuContext,
-        layer: std::ptr::NonNull<std::ffi::c_void>,
-        config: WgpuSurfaceConfig,
-        color_space: wgpu::SurfaceColorSpace,
-    ) -> anyhow::Result<Self> {
-        Self::new_from_source(
-            gpu_context,
-            &MetalLayerSource(layer),
-            config,
-            color_space,
-            None,
-        )
-    }
-
     #[cfg(not(target_family = "wasm"))]
-    fn new_from_source(
+    pub(crate) fn new_from_source(
         gpu_context: GpuContext,
-        source: &impl SurfaceSource,
+        source: &(impl SurfaceSource + ?Sized),
         config: WgpuSurfaceConfig,
         color_space: wgpu::SurfaceColorSpace,
         compositor_gpu: Option<CompositorGpuHint>,
@@ -450,6 +445,7 @@ impl WgpuRenderer {
             surface_configured,
             compositor_gpu,
             atlas,
+            source.clone_box(),
         )
     }
 
@@ -494,11 +490,7 @@ impl WgpuRenderer {
         device: &wgpu::Device,
         config: &WgpuSurfaceConfig,
         color_space: wgpu::SurfaceColorSpace,
-    ) -> anyhow::Result<(
-        wgpu::SurfaceConfiguration,
-        wgpu::CompositeAlphaMode,
-        wgpu::CompositeAlphaMode,
-    )> {
+    ) -> anyhow::Result<(wgpu::SurfaceConfiguration, AlphaModes)> {
         let surface_caps = surface.get_capabilities(adapter);
         let preferred_formats = [
             wgpu::TextureFormat::Bgra8Unorm,
@@ -523,74 +515,28 @@ impl WgpuRenderer {
                 )
             })?;
 
-        let pick_alpha_mode =
-            |preferences: &[wgpu::CompositeAlphaMode]| -> anyhow::Result<wgpu::CompositeAlphaMode> {
-                preferences
-                    .iter()
-                    .find(|p| surface_caps.alpha_modes.contains(p))
-                    .copied()
-                    .or_else(|| surface_caps.alpha_modes.first().copied())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Surface reports no supported alpha modes for adapter {:?}",
-                            adapter.get_info().name
-                        )
-                    })
-            };
+        let alpha_modes =
+            AlphaModes::from_supported(&surface_caps.alpha_modes).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Surface reports no supported alpha modes for adapter {:?}",
+                    adapter.get_info().name
+                )
+            })?;
 
-        // Metal offers no `PreMultiplied`. A `CAMetalLayer` composites premultiplied
-        // colors, also in the `PostMultiplied` mode.
-        let transparent_alpha_mode = if adapter.get_info().backend == wgpu::Backend::Metal {
-            pick_alpha_mode(&[wgpu::CompositeAlphaMode::PostMultiplied])?
-        } else {
-            pick_alpha_mode(&[
-                wgpu::CompositeAlphaMode::PreMultiplied,
-                wgpu::CompositeAlphaMode::Inherit,
-            ])?
-        };
-
-        let opaque_alpha_mode = pick_alpha_mode(&[
-            wgpu::CompositeAlphaMode::Opaque,
-            wgpu::CompositeAlphaMode::Inherit,
-        ])?;
-
-        let alpha_mode = if config.transparent {
-            transparent_alpha_mode
-        } else {
-            opaque_alpha_mode
-        };
-
-        let max_texture_size = device.limits().max_texture_dimension_2d;
-
-        let requested_width = config.size.width.0 as u32;
-        let requested_height = config.size.height.0 as u32;
-        let clamped_width = requested_width.min(max_texture_size);
-        let clamped_height = requested_height.min(max_texture_size);
-
-        if clamped_width != requested_width || clamped_height != requested_height {
-            warn!(
-                "Requested surface size ({}, {}) exceeds maximum texture dimension {}. \
-                 Clamping to ({}, {}). Window content may not fill the entire window.",
-                requested_width, requested_height, max_texture_size, clamped_width, clamped_height
-            );
-        }
-
+        let (width, height) = surface_extent(config.size, device.limits().max_texture_dimension_2d);
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             color_space,
-            width: clamped_width.max(1),
-            height: clamped_height.max(1),
-            present_mode: config
-                .preferred_present_mode
-                .filter(|mode| surface_caps.present_modes.contains(mode))
-                .unwrap_or(wgpu::PresentMode::Fifo),
+            width,
+            height,
+            present_mode: present_mode(&surface_caps.present_modes, config.preferred_present_mode),
             desired_maximum_frame_latency: 2,
-            alpha_mode,
+            alpha_mode: alpha_modes.pick(config.transparent),
             view_formats: vec![],
         };
 
-        Ok((surface_config, transparent_alpha_mode, opaque_alpha_mode))
+        Ok((surface_config, alpha_modes))
     }
 
     fn new_internal(
@@ -602,43 +548,31 @@ impl WgpuRenderer {
         surface_configured: bool,
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Arc<WgpuAtlas>,
+        #[cfg(not(target_family = "wasm"))] source: Box<dyn SurfaceSource>,
     ) -> anyhow::Result<Self> {
-        let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
-            Self::surface_configuration(
-                &surface,
-                &context.adapter,
-                &context.device,
-                &config,
-                color_space,
-            )?;
-        // Adapter selection configures the surface with this same configuration when it
-        // creates the context, except for the default color space that it always uses.
-        // Configure it here in the other cases.
-        if !surface_configured || color_space != wgpu::SurfaceColorSpace::Auto {
-            surface.configure(&context.device, &surface_config);
-        }
-
-        let surface_format = surface_config.format;
-        let alpha_mode = surface_config.alpha_mode;
-        let max_texture_size = context.device.limits().max_texture_dimension_2d;
-        let core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
-
+        let gpu = WindowGpu::new(
+            context,
+            &surface,
+            &config,
+            color_space,
+            surface_configured,
+            &atlas,
+        )?;
         Ok(Self {
             context: gpu_context,
             compositor_gpu,
-            state: RendererState::Ready { surface, core },
-            surface_config,
+            config,
+            color_space,
+            text: TextRendering::from_env(),
             atlas,
-            transparent_alpha_mode,
-            opaque_alpha_mode,
-            max_texture_size,
-            is_bgr: false,
-            text_contrast: None,
-            failed_frame_count: 0,
-            device_errors: Arc::clone(context.errors()),
-            observed_error_generation: 0,
-            last_surface_error: None,
-            needs_redraw: false,
+            state: RendererState::Ready { surface, gpu },
+            frame_failures: FrameFailures::default(),
+            last_frame_error: None,
+            force_render: false,
+            #[cfg(not(target_family = "wasm"))]
+            source,
+            #[cfg(not(target_family = "wasm"))]
+            device_retry: DeviceRetry::default(),
         })
     }
 }
@@ -1101,72 +1035,43 @@ impl WgpuRenderer {
     /// Records the new drawable size and reconfigures the surface when one is present.
     /// The size is kept even without GPU resources so that recovery restores it.
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
-        let width = size.width.0 as u32;
-        let height = size.height.0 as u32;
-
-        if width == self.surface_config.width && height == self.surface_config.height {
-            return;
-        }
-
-        let clamped_width = width.min(self.max_texture_size);
-        let clamped_height = height.min(self.max_texture_size);
-        if clamped_width != width || clamped_height != height {
-            warn!(
-                "Requested surface size ({}, {}) exceeds maximum texture dimension {}. \
-                 Clamping to ({}, {}). Window content may not fill the entire window.",
-                width, height, self.max_texture_size, clamped_width, clamped_height
-            );
-        }
-        self.surface_config.width = clamped_width.max(1);
-        self.surface_config.height = clamped_height.max(1);
-
-        if let RendererState::Ready { surface, core } = &self.state {
-            surface.configure(&core.resources.device, &self.surface_config);
-        }
+        self.config.size = size;
+        self.change_gpu(|gpu| gpu.set_size(size));
     }
 
     pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
-        self.is_bgr = is_bgr;
-        if let Some(core) = self.core_mut() {
-            core.is_bgr = is_bgr;
-        }
+        self.text.is_bgr = is_bgr;
     }
 
     pub fn set_text_contrast(&mut self, contrast: TextContrast) {
-        self.text_contrast = Some(contrast);
-        if let Some(core) = self.core_mut() {
-            core.rendering_params.set_text_contrast(contrast);
-        }
+        self.text.set_contrast(contrast);
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {
-        let new_alpha_mode = if transparent {
-            self.transparent_alpha_mode
-        } else {
-            self.opaque_alpha_mode
-        };
-        if new_alpha_mode == self.surface_config.alpha_mode {
-            return;
-        }
-        self.surface_config.alpha_mode = new_alpha_mode;
-        let format = self.surface_config.format;
+        self.config.transparent = transparent;
+        self.change_gpu(|gpu| gpu.set_alpha_mode(transparent));
+    }
 
-        let Some(core) = self.core_mut() else {
-            return;
-        };
-        core.rebuild_pipelines(format, new_alpha_mode);
-
-        if let RendererState::Ready { surface, core } = &self.state {
-            surface.configure(&core.resources.device, &self.surface_config);
+    /// Changes the GPU objects with `change`, and configures the surface when `change`
+    /// returns true.
+    fn change_gpu(&mut self, change: impl FnOnce(&mut WindowGpu) -> bool) {
+        match &mut self.state {
+            RendererState::Ready { surface, gpu } => {
+                if change(gpu) {
+                    surface.configure(&gpu.core.resources.device, &gpu.surface_config);
+                }
+            }
+            RendererState::Unconfigured { gpu } => {
+                change(gpu);
+            }
+            RendererState::Lost | RendererState::Released => {}
         }
     }
 
     #[allow(dead_code)]
     pub fn viewport_size(&self) -> Size<DevicePixels> {
-        Size {
-            width: DevicePixels(self.surface_config.width as i32),
-            height: DevicePixels(self.surface_config.height as i32),
-        }
+        self.gpu()
+            .map_or(self.config.size, |gpu| surface_size(&gpu.surface_config))
     }
 
     pub fn sprite_atlas(&self) -> &Arc<WgpuAtlas> {
@@ -1189,11 +1094,20 @@ impl WgpuRenderer {
         })
     }
 
-    pub fn max_texture_size(&self) -> u32 {
-        self.max_texture_size
+    /// The largest side of a texture that the device holds. It is `None` once GPU
+    /// resources are released.
+    pub fn max_texture_size(&self) -> Option<u32> {
+        self.core().map(|core| core.max_texture_size)
     }
 
+    /// Draws the scene, and tells whether it presented a frame. After a lost device, it
+    /// makes a new device when a try is due, and draws nothing: see `take_force_render`.
     pub fn draw(&mut self, scene: &Scene) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        if self.device_lost() {
+            self.recover();
+            return false;
+        }
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
             if matches!(self.state, RendererState::Ready { .. }) {
@@ -1209,31 +1123,23 @@ impl WgpuRenderer {
         // Android background/rotation transitions).  Attempting to acquire
         // a texture from an unconfigured surface can block indefinitely on
         // some drivers (Adreno).
-        let RendererState::Ready { surface, core } = &mut self.state else {
+        let RendererState::Ready { surface, gpu } = &mut self.state else {
             return false;
         };
+        let WindowGpu {
+            core,
+            surface_config,
+            ..
+        } = gpu;
 
-        if let Some(error) = self.last_surface_error.take().or_else(|| {
-            self.device_errors
-                .observe_error(&mut self.observed_error_generation)
-        }) {
-            self.failed_frame_count += 1;
-            log::error!(
-                "GPU error during frame (failure {} of 10): {error}",
-                self.failed_frame_count
-            );
-
-            // TBD. Does retrying more actually help?
-            if self.failed_frame_count > 10 {
-                panic!("Too many consecutive GPU errors. Last error: {error}");
-            } else if self.failed_frame_count > 5 {
-                self.atlas.clear();
-                self.needs_redraw = true;
-                self.failed_frame_count = 0;
-                return false;
-            }
-        } else {
-            self.failed_frame_count = 0;
+        let error = self
+            .last_frame_error
+            .take()
+            .or_else(|| core.observe_error());
+        if self.frame_failures.check(error) == FrameCheck::Recover {
+            self.atlas.clear();
+            self.force_render = true;
+            return false;
         }
 
         let frame = match surface.get_current_texture() {
@@ -1241,18 +1147,18 @@ impl WgpuRenderer {
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 // Textures must be destroyed before the surface can be reconfigured.
                 drop(frame);
-                surface.configure(&core.resources.device, &self.surface_config);
+                surface.configure(&core.resources.device, surface_config);
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                surface.configure(&core.resources.device, &self.surface_config);
+                surface.configure(&core.resources.device, surface_config);
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
-                self.last_surface_error = Some("Surface texture validation error".to_string());
+                self.last_frame_error = Some("Surface texture validation error".to_string());
                 return false;
             }
         };
@@ -1266,12 +1172,18 @@ impl WgpuRenderer {
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        if let Err(error) =
-            core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None)
-        {
-            log::error!("{error:#}");
+        if let Err(error) = core.render_frame(
+            scene,
+            &self.text,
+            &frame_view,
+            size,
+            wgpu::Color::TRANSPARENT,
+            None,
+        ) {
+            self.last_frame_error = Some(format!("{error:#}"));
             return false;
         }
+        self.frame_failures.submit();
 
         core.resources.queue.present(frame);
         #[cfg(not(target_family = "wasm"))]
@@ -1291,7 +1203,9 @@ impl WgpuRendererCore {
     ) -> Self {
         let device = Arc::clone(&context.device);
         let queue = Arc::clone(&context.queue);
-        let rendering_params = RenderingParameters::new();
+        // The device can be shared with earlier renderers. Observe only the errors raised
+        // from here on, also the errors while this renderer builds its pipelines.
+        let observed_error_generation = context.errors().current_generation();
         let uses_texture_instance_data = context.uses_texture_instance_data();
         let dual_source_blending = context.supports_dual_source_blending();
         let bind_group_layouts =
@@ -1386,6 +1300,7 @@ impl WgpuRendererCore {
         Self {
             resources: WgpuResources {
                 device,
+                device_generation: context.device_generation(),
                 queue,
                 pipelines,
                 bind_group_layouts,
@@ -1401,15 +1316,21 @@ impl WgpuRendererCore {
             max_instance_data_size,
             instance_data_alignment,
             uses_texture_instance_data,
-            rendering_params,
-            is_bgr: false,
             dual_source_blending,
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
             target_format,
             max_texture_size,
+            errors: Arc::clone(context.errors()),
+            observed_error_generation,
         }
+    }
+
+    /// Returns the last error of the device that this renderer has not seen yet.
+    fn observe_error(&mut self) -> Option<String> {
+        self.errors
+            .observe_error(&mut self.observed_error_generation)
     }
 
     fn resources(&self) -> &WgpuResources {
@@ -1438,6 +1359,7 @@ impl WgpuRendererCore {
     fn render_frame(
         &mut self,
         scene: &Scene,
+        text: &TextRendering,
         target_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
@@ -1456,13 +1378,7 @@ impl WgpuRendererCore {
 
         self.atlas.before_frame();
 
-        let gamma_params = GammaParams {
-            gamma_ratios: self.rendering_params.gamma_ratios,
-            grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast: self.rendering_params.subpixel_enhanced_contrast,
-            is_bgr: self.is_bgr as u32,
-            _pad: 0,
-        };
+        let gamma_params = text.gamma_params();
         self.resources.queue.write_buffer(
             &self.resources.globals_buffer,
             self.gamma_offset,
@@ -1661,6 +1577,7 @@ impl WgpuRendererCore {
                             let resources = self.resources();
                             content.draw(WgpuSurfaceFrame {
                                 device: &resources.device,
+                                device_generation: resources.device_generation,
                                 queue: &resources.queue,
                                 encoder: &mut encoder,
                                 target: frame_view,
@@ -2222,11 +2139,13 @@ impl WgpuRenderer {
     /// surface later without losing cached atlas textures.
     pub fn unconfigure_surface(&mut self) {
         self.state = match std::mem::replace(&mut self.state, RendererState::Released) {
-            RendererState::Ready { core, surface } => {
+            RendererState::Ready { gpu, surface } => {
                 drop(surface);
-                RendererState::Unconfigured { core }
+                RendererState::Unconfigured { gpu }
             }
-            state @ (RendererState::Unconfigured { .. } | RendererState::Released) => state,
+            state @ (RendererState::Unconfigured { .. }
+            | RendererState::Lost
+            | RendererState::Released) => state,
         };
     }
 
@@ -2239,53 +2158,52 @@ impl WgpuRenderer {
     /// different instance will cause a "Device does not exist" panic because
     /// the wgpu device is bound to its originating instance.
     #[cfg(not(target_family = "wasm"))]
-    pub fn replace_surface<W: HasWindowHandle>(
+    pub fn replace_surface<W>(
         &mut self,
         window: &W,
-        config: WgpuSurfaceConfig,
+        mut config: WgpuSurfaceConfig,
         instance: &wgpu::Instance,
-    ) -> anyhow::Result<()> {
-        let window_handle = window
-            .window_handle()
-            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
-
-        let surface = create_surface(instance, window_handle.as_raw())?;
-
-        let width = (config.size.width.0 as u32).max(1);
-        let height = (config.size.height.0 as u32).max(1);
-
-        let alpha_mode = if config.transparent {
-            self.transparent_alpha_mode
-        } else {
-            self.opaque_alpha_mode
+    ) -> anyhow::Result<()>
+    where
+        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
+        // The surface keeps its present mode when the config asks for none.
+        config.preferred_present_mode = config
+            .preferred_present_mode
+            .or(self.config.preferred_present_mode);
+        // A recovery makes the surface from the config and the window, so they stay also
+        // when the GPU is lost.
+        self.config = config;
+        self.source = Box::new(WindowSource(window.clone()));
+        let surface = self.source.create_surface(instance)?;
+        let present_modes = {
+            let gpu_context = self.context.as_ref().map(|context| context.borrow());
+            let Some(context) = gpu_context.as_ref().and_then(|context| context.as_ref()) else {
+                anyhow::bail!("Cannot replace the surface: the renderer has no GPU context")
+            };
+            surface.get_capabilities(&context.adapter).present_modes
         };
-        let alpha_mode_changed = alpha_mode != self.surface_config.alpha_mode;
 
-        self.surface_config.width = width;
-        self.surface_config.height = height;
-        self.surface_config.alpha_mode = alpha_mode;
-        if let Some(mode) = config.preferred_present_mode {
-            self.surface_config.present_mode = mode;
-        }
-
-        let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
+        let mut gpu = match std::mem::replace(&mut self.state, RendererState::Released) {
             RendererState::Ready {
-                core,
+                gpu,
                 surface: old_surface,
             } => {
                 drop(old_surface);
-                core
+                gpu
             }
-            RendererState::Unconfigured { core } => core,
-            RendererState::Released => {
+            RendererState::Unconfigured { gpu } => gpu,
+            state @ (RendererState::Lost | RendererState::Released) => {
+                self.state = state;
                 anyhow::bail!("Cannot replace the surface: GPU resources have been released")
             }
         };
-        if alpha_mode_changed {
-            core.rebuild_pipelines(self.surface_config.format, alpha_mode);
-        }
-        surface.configure(&core.resources.device, &self.surface_config);
-        self.state = RendererState::Ready { surface, core };
+        gpu.set_size(self.config.size);
+        gpu.set_alpha_mode(self.config.transparent);
+        gpu.surface_config.present_mode =
+            present_mode(&present_modes, self.config.preferred_present_mode);
+        surface.configure(&gpu.core.resources.device, &gpu.surface_config);
+        self.set_ready(surface, gpu);
 
         Ok(())
     }
@@ -2298,94 +2216,104 @@ impl WgpuRenderer {
 
     /// Returns true if the GPU device was lost and recovery is needed.
     pub fn device_lost(&self) -> bool {
-        self.device_errors.device_lost()
+        match &self.state {
+            RendererState::Ready { gpu, .. } | RendererState::Unconfigured { gpu } => {
+                gpu.core.errors.device_lost()
+            }
+            RendererState::Lost => true,
+            RendererState::Released => false,
+        }
     }
 
-    /// Returns true if a redraw is needed because GPU state was cleared.
-    /// Calling this method clears the flag.
-    pub fn needs_redraw(&mut self) -> bool {
-        std::mem::take(&mut self.needs_redraw)
+    /// The GPU error that stays after the renderer dropped its GPU caches to recover.
+    /// The errors of the device that the renderer shares with other windows count.
+    pub fn gpu_failure(&self) -> Option<GpuFailure> {
+        self.frame_failures.failure()
     }
 
-    /// Recovers from a lost GPU device by recreating the renderer with a new context.
-    ///
-    /// Call this after detecting `device_lost()` returns true.
-    ///
-    /// This method coordinates recovery across multiple windows:
-    /// - The first window to call this will recreate the shared context
-    /// - Subsequent windows will adopt the already-recovered context
+    /// Tells whether the next frame must build the scene again, and clears the flag.
+    pub fn take_force_render(&mut self) -> bool {
+        std::mem::take(&mut self.force_render)
+    }
+
+    /// Makes the GPU objects of the renderer for a new device, when a try is due. A
+    /// window adopts the device that another window made. A try that fails counts as a
+    /// failed frame.
     #[cfg(not(target_family = "wasm"))]
-    pub fn recover<W>(&mut self, window: &W) -> anyhow::Result<()>
-    where
-        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
-    {
-        let gpu_context = self.context.as_ref().expect("recover requires gpu_context");
-
-        // Check if another window already recovered the context
+    fn recover(&mut self) {
+        self.force_render = true;
+        // Drop the old resources to release the device and its GPU memory.
+        self.state = RendererState::Lost;
+        let gpu_context = Rc::clone(self.context.as_ref().expect("recover requires gpu_context"));
         let needs_new_context = gpu_context
             .borrow()
             .as_ref()
             .is_none_or(|ctx| ctx.device_lost());
+        let now = Instant::now();
+        if needs_new_context && !self.device_retry.due(now) {
+            return;
+        }
+        match self.recreate(&gpu_context, needs_new_context) {
+            Ok(()) => {
+                self.device_retry = DeviceRetry::default();
+                log::info!("GPU recovery complete");
+            }
+            Err(error) => {
+                self.device_retry.failed(now);
+                log::warn!("GPU recovery failed, will retry: {error:#}");
+                let error = format!("GPU recovery failed: {error:#}");
+                self.frame_failures.check(Some(error));
+            }
+        }
+    }
 
-        let source = WindowSource(window);
-        let config = WgpuSurfaceConfig {
-            size: gpui::Size {
-                width: gpui::DevicePixels(self.surface_config.width as i32),
-                height: gpui::DevicePixels(self.surface_config.height as i32),
-            },
-            transparent: self.surface_config.alpha_mode != wgpu::CompositeAlphaMode::Opaque,
-            preferred_present_mode: Some(self.surface_config.present_mode),
-        };
-
+    /// Makes the GPU objects of the renderer, and a new context first when
+    /// `needs_new_context`. The settings of the renderer and its count of failed frames
+    /// stay.
+    #[cfg(not(target_family = "wasm"))]
+    fn recreate(
+        &mut self,
+        gpu_context: &GpuContext,
+        needs_new_context: bool,
+    ) -> anyhow::Result<()> {
         let surface = if needs_new_context {
             log::warn!("GPU device lost, recreating context...");
-
-            // Drop old resources to release Arc<Device>/Arc<Queue> and GPU resources
-            self.state = RendererState::Released;
             *gpu_context.borrow_mut() = None;
-
-            // Wait briefly for the GPU driver to stabilize, then try to
-            // recreate the context without software renderers. If this fails
-            // the caller should request another frame and retry — the real GPU
-            // may need more time to come back (e.g. after suspend/resume).
-            std::thread::sleep(std::time::Duration::from_millis(350));
-
-            let (new_context, surface) =
-                create_context_and_surface(&source, self.compositor_gpu, &config, true)?;
+            let reject_software = !self.device_retry.admits_software();
+            let (new_context, surface) = create_context_and_surface(
+                &*self.source,
+                self.compositor_gpu,
+                &self.config,
+                reject_software,
+            )?;
             *gpu_context.borrow_mut() = Some(new_context);
             surface
         } else {
             let ctx_ref = gpu_context.borrow();
-            let instance = &ctx_ref.as_ref().unwrap().instance;
-            source.create_surface(instance)?
+            let instance = &ctx_ref.as_ref().expect("context should exist").instance;
+            self.source.create_surface(instance)?
         };
 
-        let gpu_context = Rc::clone(gpu_context);
         let ctx_ref = gpu_context.borrow();
         let context = ctx_ref.as_ref().expect("context should exist");
-
-        self.state = RendererState::Released;
         self.atlas.handle_device_lost(context);
-
-        let is_bgr = self.is_bgr;
-        let text_contrast = self.text_contrast;
-        *self = Self::new_internal(
-            Some(gpu_context.clone()),
+        let gpu = WindowGpu::new(
             context,
-            surface,
-            config,
-            self.surface_config.color_space,
+            &surface,
+            &self.config,
+            self.color_space,
             needs_new_context,
-            self.compositor_gpu,
-            self.atlas.clone(),
+            &self.atlas,
         )?;
-        self.set_subpixel_layout(is_bgr);
-        if let Some(contrast) = text_contrast {
-            self.set_text_contrast(contrast);
-        }
-
-        log::info!("GPU recovery complete");
+        self.set_ready(surface, gpu);
         Ok(())
+    }
+
+    /// Draws to a new surface. An error of the frames on the old surface is dropped.
+    #[cfg(not(target_family = "wasm"))]
+    fn set_ready(&mut self, surface: wgpu::Surface<'static>, gpu: WindowGpu) {
+        self.state = RendererState::Ready { surface, gpu };
+        self.last_frame_error = None;
     }
 }
 
@@ -2431,10 +2359,9 @@ impl HeadlessRenderTarget {
     )
 ))]
 pub struct WgpuHeadlessRenderer {
-    context: WgpuContext,
     core: WgpuRendererCore,
+    text: TextRendering,
     render_target: Option<HeadlessRenderTarget>,
-    observed_error_generation: u64,
     /// `None` when the device supports neither timestamp nor pipeline statistics queries.
     #[cfg(feature = "bench-support")]
     gpu_frame_profiler: Option<GpuFrameProfiler>,
@@ -2656,9 +2583,6 @@ impl QueryPool {
 impl WgpuHeadlessRenderer {
     pub fn new() -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
-        // The device may be shared with earlier renderers; observe only errors raised from
-        // here on, including any while this renderer builds its pipelines.
-        let observed_error_generation = context.errors().current_generation();
         #[cfg(feature = "bench-support")]
         let gpu_frame_profiler = GpuFrameProfiler::new(&context.device, &context.queue);
         let atlas = Arc::new(WgpuAtlas::from_context(&context));
@@ -2670,10 +2594,9 @@ impl WgpuHeadlessRenderer {
         );
 
         Ok(Self {
-            context,
             core,
+            text: TextRendering::from_env(),
             render_target: None,
-            observed_error_generation,
             #[cfg(feature = "bench-support")]
             gpu_frame_profiler,
         })
@@ -2724,14 +2647,10 @@ impl WgpuHeadlessRenderer {
 
     fn check_gpu_errors(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.context.device_lost(),
+            !self.core.errors.device_lost(),
             "GPU device was lost during headless rendering"
         );
-        if let Some(error) = self
-            .context
-            .errors()
-            .observe_error(&mut self.observed_error_generation)
-        {
+        if let Some(error) = self.core.observe_error() {
             anyhow::bail!("GPU error during headless rendering: {error}");
         }
         Ok(())
@@ -2767,9 +2686,9 @@ impl WgpuHeadlessRenderer {
             _ = time_on_gpu;
             None
         };
-        let result = self
-            .core
-            .render_frame(scene, &view, size, wgpu::Color::BLACK, queries);
+        let result =
+            self.core
+                .render_frame(scene, &self.text, &view, size, wgpu::Color::BLACK, queries);
         #[cfg(feature = "bench-support")]
         if result.is_err() && recorded_frame {
             if let Some(profiler) = &mut self.gpu_frame_profiler {
@@ -2921,7 +2840,7 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         let Some(profiler) = &mut self.gpu_frame_profiler else {
             return Err(gpui::GpuStatsUnsupported.into());
         };
-        let stats = profiler.take_stats(&self.context.queue)?;
+        let stats = profiler.take_stats(&self.core.resources.queue)?;
         self.check_gpu_errors()?;
         Ok(stats)
     }
@@ -2945,18 +2864,21 @@ fn instance_range(range: Range<usize>) -> Range<u32> {
 
 /// A native target that the renderer makes surfaces for.
 #[cfg(not(target_family = "wasm"))]
-trait SurfaceSource {
+pub(crate) trait SurfaceSource {
     /// The display handle for the instances that draw to the target.
     fn display(&self) -> Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>;
 
     fn create_surface(&self, instance: &wgpu::Instance) -> anyhow::Result<wgpu::Surface<'static>>;
+
+    /// A copy for a renderer to keep, to make the surface of a new device.
+    fn clone_box(&self) -> Box<dyn SurfaceSource>;
 }
 
 #[cfg(not(target_family = "wasm"))]
-struct WindowSource<'a, W>(&'a W);
+pub(crate) struct WindowSource<W>(pub(crate) W);
 
 #[cfg(not(target_family = "wasm"))]
-impl<W> SurfaceSource for WindowSource<'_, W>
+impl<W> SurfaceSource for WindowSource<W>
 where
     W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
 {
@@ -2971,11 +2893,16 @@ where
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
         create_surface(instance, window_handle.as_raw())
     }
+
+    fn clone_box(&self) -> Box<dyn SurfaceSource> {
+        Box::new(Self(self.0.clone()))
+    }
 }
 
-/// A `CAMetalLayer`. Each surface retains it.
+/// A `CAMetalLayer` that lives as long as the renderer. Each surface retains it.
 #[cfg(target_vendor = "apple")]
-struct MetalLayerSource(std::ptr::NonNull<std::ffi::c_void>);
+#[derive(Clone, Copy)]
+pub(crate) struct MetalLayerSource(pub(crate) std::ptr::NonNull<std::ffi::c_void>);
 
 #[cfg(target_vendor = "apple")]
 impl SurfaceSource for MetalLayerSource {
@@ -2986,17 +2913,32 @@ impl SurfaceSource for MetalLayerSource {
 
     fn create_surface(&self, instance: &wgpu::Instance) -> anyhow::Result<wgpu::Surface<'static>> {
         let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(self.0.as_ptr());
-        // SAFETY: the caller of `WgpuRenderer::new_from_metal_layer` gives a `CAMetalLayer`.
+        // SAFETY: the field is a live `CAMetalLayer`.
         unsafe { instance.create_surface_unsafe(target) }
             .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))
     }
+
+    fn clone_box(&self) -> Box<dyn SurfaceSource> {
+        Box::new(*self)
+    }
+}
+
+/// The preferred present mode when the surface supports it, or else `Fifo`, which every
+/// surface supports.
+fn present_mode(
+    supported: &[wgpu::PresentMode],
+    preferred: Option<wgpu::PresentMode>,
+) -> wgpu::PresentMode {
+    preferred
+        .filter(|mode| supported.contains(mode))
+        .unwrap_or(wgpu::PresentMode::Fifo)
 }
 
 /// Creates the context on the first group of backends with an adapter that can draw
 /// to the window.
 #[cfg(not(target_family = "wasm"))]
 fn create_context_and_surface(
-    source: &impl SurfaceSource,
+    source: &(impl SurfaceSource + ?Sized),
     compositor_gpu: Option<CompositorGpuHint>,
     config: &WgpuSurfaceConfig,
     reject_software: bool,
@@ -3036,49 +2978,6 @@ fn create_surface(
                 raw_window_handle,
             })
             .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))
-    }
-}
-
-struct RenderingParameters {
-    gamma_ratios: [f32; 4],
-    grayscale_enhanced_contrast: f32,
-    subpixel_enhanced_contrast: f32,
-}
-
-impl RenderingParameters {
-    fn new() -> Self {
-        use std::env;
-
-        let gamma = env::var("GPUI_FONTS_GAMMA")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1.8_f32)
-            .clamp(1.0, 2.2);
-        let gamma_ratios = get_gamma_correction_ratios(gamma);
-
-        let grayscale_enhanced_contrast = env::var("GPUI_FONTS_GRAYSCALE_ENHANCED_CONTRAST")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1.0_f32)
-            .max(0.0);
-
-        let subpixel_enhanced_contrast = env::var("GPUI_FONTS_SUBPIXEL_ENHANCED_CONTRAST")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.5_f32)
-            .max(0.0);
-
-        Self {
-            gamma_ratios,
-            grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast,
-        }
-    }
-
-    fn set_text_contrast(&mut self, contrast: TextContrast) {
-        self.gamma_ratios = get_gamma_correction_ratios(contrast.gamma);
-        self.grayscale_enhanced_contrast = contrast.grayscale_enhanced_contrast;
-        self.subpixel_enhanced_contrast = contrast.subpixel_enhanced_contrast;
     }
 }
 

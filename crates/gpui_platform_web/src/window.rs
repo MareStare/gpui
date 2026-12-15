@@ -1037,6 +1037,10 @@ impl PlatformWindow for WebWindow {
         true
     }
 
+    fn gpu_failure(&self) -> Option<gpui::GpuFailure> {
+        self.inner.state.borrow().renderer.gpu_failure()
+    }
+
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
 
     fn request_decorations(&self, _decorations: WindowDecorations) {}

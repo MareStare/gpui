@@ -353,10 +353,10 @@ impl WindowsWindowInner {
         self.unregister();
         self.set_pointer_lock(None);
         // The surface of the wgpu renderer must go before the window.
-        if let crate::renderer::WindowRenderer::Wgpu(renderer) =
+        if let gpui_renderer_wgpu::WindowRenderer::Wgpu { renderer, .. } =
             &mut *self.state.renderer.borrow_mut()
         {
-            renderer.destroy();
+            renderer.renderer_mut().destroy();
         }
         let callback = { self.state.callbacks.close.take() };
         // Re-enable parent window if this was a modal dialog
@@ -1393,11 +1393,9 @@ impl WindowsWindowInner {
         let graphics = lparam.0 as *const GraphicsSession;
         // The sender keeps the graphics handle alive for the synchronous message.
         let graphics = unsafe { &*graphics };
-        if let Err(err) = self
-            .state
-            .renderer
-            .borrow_mut()
-            .handle_device_lost(graphics)
+        // The wgpu renderer has its own device and recovers it when it draws.
+        if let Some(renderer) = self.state.renderer.borrow_mut().native_mut()
+            && let Err(err) = graphics.recover_renderer(&mut renderer.0)
         {
             panic!("Device lost: {err}");
         }
@@ -1448,7 +1446,9 @@ impl WindowsWindowInner {
         if force_render {
             // Re-enable drawing after a device loss recovery. The forced render
             // will rebuild the scene with fresh atlas textures.
-            self.state.renderer.borrow_mut().mark_drawable();
+            if let Some(renderer) = self.state.renderer.borrow_mut().native_mut() {
+                renderer.0.mark_drawable();
+            }
         }
         let (signal_at, signal_source) = self.state.frame_signal.take().map_or(
             (None, FrameRequestSource::NativeCallback),
@@ -1460,6 +1460,9 @@ impl WindowsWindowInner {
             signal_at,
             signal_source,
         });
+        if self.state.renderer.borrow_mut().take_force_render() {
+            self.state.force_render_pending.set(true);
+        }
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);

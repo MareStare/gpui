@@ -616,10 +616,12 @@ impl WaylandWindowState {
 
             // Set max window size based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
-            let max_texture_size = renderer.max_texture_size() as i32;
-            xdg_state
-                .toplevel
-                .set_max_size(max_texture_size, max_texture_size);
+            if let Some(max_texture_size) = renderer.max_texture_size() {
+                let max_texture_size = max_texture_size as i32;
+                xdg_state
+                    .toplevel
+                    .set_max_size(max_texture_size, max_texture_size);
+            }
         }
 
         Ok(Self {
@@ -2109,28 +2111,6 @@ impl PlatformWindow for WaylandWindow {
             return;
         };
 
-        if renderer.device_lost() {
-            let raw_window = RawWindow {
-                window: state.surface.id().as_ptr().cast::<std::ffi::c_void>(),
-                display: state
-                    .surface
-                    .backend()
-                    .upgrade()
-                    .unwrap()
-                    .display_ptr()
-                    .cast::<std::ffi::c_void>(),
-            };
-            match renderer.recover(&raw_window) {
-                Ok(()) => {}
-                Err(err) => {
-                    log::warn!("GPU recovery failed, will retry on next frame: {err}");
-                }
-            }
-
-            state.redraw_requested = true;
-            return;
-        }
-
         // Surface state changed during this GPUI tick is included in this presentation.
         state.redraw_requested = false;
         if state.pending_frame_callback.is_none() {
@@ -2145,7 +2125,7 @@ impl PlatformWindow for WaylandWindow {
             self.0.frame_loop.set(FrameLoop::PresentationFailed);
         }
 
-        if renderer.needs_redraw() {
+        if renderer.take_force_render() {
             state.redraw_requested = true;
         }
     }
@@ -2324,6 +2304,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn draws_custom_surfaces(&self) -> bool {
         true
+    }
+
+    fn gpu_failure(&self) -> Option<gpui::GpuFailure> {
+        self.borrow().renderer.as_ref()?.gpu_failure()
     }
 
     fn play_system_bell(&self) {

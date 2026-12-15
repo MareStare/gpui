@@ -6,7 +6,7 @@ use anyhow::Context as _;
 use gpui_util::ResultExt;
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use wgpu::TextureFormat;
 
 #[derive(Clone)]
@@ -19,6 +19,17 @@ pub struct WgpuContext {
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     errors: Arc<DeviceErrorState>,
+    device_generation: u64,
+}
+
+/// A number that no other device of the process has. wgpu compares devices by the
+/// address of their state, so a new device can take the address of a dropped device and
+/// compare equal to it:
+/// <https://github.com/gfx-rs/wgpu/blob/c1581b33f57e9fa48a2fa9dcaa2f7d367abd4951/wgpu/src/backend/wgpu_core.rs#L720>.
+/// No upstream issue is filed: wgpu gives a device no id that stays unique.
+fn next_device_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Errors reported by wgpu's device-wide callbacks.
@@ -64,9 +75,9 @@ impl DeviceErrorState {
     }
 
     /// Returns the latest error once per observer, without consuming shared state.
-    /// Start each observer at zero, including after switching devices, so errors
-    /// raised during construction are observed. Multiple errors between observations
-    /// coalesce into the latest error; this is not an error queue.
+    /// An observer that starts at zero sees the latest error of the device. Multiple
+    /// errors between observations coalesce into the latest error; this is not an
+    /// error queue.
     pub fn observe_error(&self, generation: &mut u64) -> Option<String> {
         let last_error = self.last_error.lock();
         if *generation == last_error.0 {
@@ -316,6 +327,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
+            device_generation: next_device_generation(),
         }
     }
 
@@ -427,6 +439,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
+            device_generation: next_device_generation(),
         };
         Ok(PreparedWebGraphics { context, surface })
     }
@@ -496,7 +509,7 @@ impl WgpuContext {
     /// own path. On a display of an NVIDIA GPU, that path shows black frames while the
     /// window moves. A DX12 start costs 200 to 400 ms more on an integrated GPU.
     #[cfg(not(target_family = "wasm"))]
-    pub fn backend_groups() -> Vec<wgpu::Backends> {
+    pub(crate) fn backend_groups() -> Vec<wgpu::Backends> {
         let from_env = wgpu::Backends::from_env();
         if cfg!(windows) {
             one_backend_each(from_env.unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN))
@@ -701,7 +714,7 @@ impl WgpuContext {
             Self::create_device(adapter).await?;
         // Test with the configuration the renderer will use, so that it doesn't need to
         // configure the surface a second time.
-        let (surface_config, _, _) = WgpuRenderer::surface_configuration(
+        let (surface_config, _) = WgpuRenderer::surface_configuration(
             surface,
             adapter,
             &device,
@@ -795,6 +808,12 @@ impl WgpuContext {
     /// When this returns true, the context should be recreated.
     pub fn device_lost(&self) -> bool {
         self.errors.device_lost()
+    }
+
+    /// Tells the device apart from each other device of the process. Compare it in
+    /// place of the device: see `next_device_generation`.
+    pub fn device_generation(&self) -> u64 {
+        self.device_generation
     }
 
     /// The device-wide error state, shared with renderers on this device.

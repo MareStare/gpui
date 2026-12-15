@@ -2,36 +2,35 @@
 //! `GPUI_RENDERER=metal` picks the Metal renderer. A window whose wgpu
 //! renderer fails to start uses the Metal renderer too.
 
-use std::{ffi::c_void, ptr::NonNull, rc::Rc, sync::Arc};
+use std::{ffi::c_void, ptr::NonNull, sync::Arc};
 
-use anyhow::Context as _;
-#[cfg(any(test, feature = "test-support"))]
 use anyhow::Result;
 use gpui::{DevicePixels, PlatformAtlas, Scene, Size};
-use gpui_renderer_wgpu::{
-    GpuContext, TextContrast, WgpuRenderer, WgpuSurfaceConfig, wgpu, wgpu_requested,
-};
-#[cfg(any(test, feature = "test-support"))]
-use image::RgbaImage;
+use gpui_renderer_wgpu::{NativeRenderer, TextContrast, WgpuWindowRenderer, WindowRenderer, wgpu};
 use objc2::rc::Retained;
 use objc2_quartz_core::CAMetalLayer;
 
 use crate::metal_renderer::{Context, MetalRenderer, configure_window_layer};
 
-pub enum Renderer {
-    Metal(MetalRenderer),
-    Wgpu(WgpuWindowRenderer),
-}
+pub type Renderer = WindowRenderer<MetalRenderer>;
 
-/// A wgpu renderer that draws to the backing layer of a view.
-pub struct WgpuWindowRenderer {
-    layer: Retained<CAMetalLayer>,
-    renderer: WgpuRenderer,
-}
+impl NativeRenderer for MetalRenderer {
+    const NAME: &'static str = "metal";
 
-thread_local! {
-    /// The windows of the thread share one wgpu device.
-    static WGPU_CONTEXT: GpuContext = Rc::default();
+    /// The backing layer of the view.
+    type WgpuTarget = Retained<CAMetalLayer>;
+
+    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        MetalRenderer::sprite_atlas(self).clone()
+    }
+
+    fn resize(&mut self, size: Size<DevicePixels>) {
+        self.update_drawable_size(size);
+    }
+
+    fn update_transparency(&mut self, transparent: bool) {
+        MetalRenderer::update_transparency(self, transparent);
+    }
 }
 
 /// Creates the renderer of a window. The view of the window takes the layer of the
@@ -41,133 +40,110 @@ pub fn new_renderer(
     bounds: Size<f32>,
     transparent: bool,
     use_display_p3: bool,
-) -> anyhow::Result<Renderer> {
-    if wgpu_requested("metal") {
-        match WgpuWindowRenderer::new(bounds, transparent, use_display_p3) {
-            Ok(renderer) => return Ok(Renderer::Wgpu(renderer)),
-            Err(error) => log::error!("Using the Metal renderer: {error:#}"),
-        }
-    }
-    MetalRenderer::new(context, transparent, use_display_p3).map(Renderer::Metal)
+) -> Result<Renderer> {
+    Renderer::start(
+        || new_wgpu(bounds, transparent, use_display_p3),
+        || MetalRenderer::new(context, transparent, use_display_p3),
+    )
 }
 
-impl WgpuWindowRenderer {
-    fn new(bounds: Size<f32>, transparent: bool, use_display_p3: bool) -> anyhow::Result<Self> {
-        let layer = CAMetalLayer::new();
-        configure_window_layer(&layer, transparent, use_display_p3);
-        // The scale factor of the view is not known yet. The first resize gives the
-        // drawable size.
-        let side = |pixels: f32| DevicePixels((pixels as i32).clamp(1, 16384));
-        let config = WgpuSurfaceConfig {
-            size: Size::new(side(bounds.width), side(bounds.height)),
-            transparent,
-            preferred_present_mode: None,
-        };
-        let layer_ptr = NonNull::from(&*layer).cast::<c_void>();
-        let context = WGPU_CONTEXT.with(Rc::clone);
-        // wgpu sets the color space of the layer when it configures the surface.
-        let color_space = if use_display_p3 {
-            wgpu::SurfaceColorSpace::DisplayP3
-        } else {
-            wgpu::SurfaceColorSpace::Auto
-        };
-        // SAFETY: `layer_ptr` points to a `CAMetalLayer`.
-        let mut renderer =
-            unsafe { WgpuRenderer::new_from_metal_layer(context, layer_ptr, config, color_space) }
-                .context("Creating wgpu renderer")?;
-        // The Metal renderer blends Core Text glyphs with no gamma or contrast correction.
-        renderer.set_text_contrast(TextContrast {
-            gamma: 1.0,
-            grayscale_enhanced_contrast: 0.0,
-            subpixel_enhanced_contrast: 0.0,
-        });
-        Ok(Self { layer, renderer })
-    }
+/// Creates a wgpu renderer that draws to a layer for the view.
+fn new_wgpu(
+    bounds: Size<f32>,
+    transparent: bool,
+    use_display_p3: bool,
+) -> Result<(WgpuWindowRenderer, Retained<CAMetalLayer>)> {
+    let layer = CAMetalLayer::new();
+    configure_window_layer(&layer, transparent, use_display_p3);
+    // The scale factor of the view is not known yet. The first resize gives the
+    // drawable size.
+    let size = bounds.map(|pixels| DevicePixels(pixels as i32));
+    let layer_ptr = NonNull::from(&*layer).cast::<c_void>();
+    // wgpu sets the color space of the layer when it configures the surface.
+    let color_space = if use_display_p3 {
+        wgpu::SurfaceColorSpace::DisplayP3
+    } else {
+        wgpu::SurfaceColorSpace::Auto
+    };
+    // SAFETY: `layer_ptr` points to `layer`, a `CAMetalLayer`. The window renderer
+    // drops the wgpu renderer before `layer`.
+    let mut renderer =
+        unsafe { WgpuWindowRenderer::new_metal_layer(layer_ptr, size, transparent, color_space) }?;
+    // The Metal renderer blends Core Text glyphs with no gamma or contrast correction.
+    renderer.renderer_mut().set_text_contrast(TextContrast {
+        gamma: 1.0,
+        grayscale_enhanced_contrast: 0.0,
+        subpixel_enhanced_contrast: 0.0,
+    });
+    Ok((renderer, layer))
 }
 
-impl Renderer {
-    /// Whether the renderer draws the custom surfaces of the scene.
-    pub const fn draws_custom_surfaces(&self) -> bool {
-        matches!(self, Self::Wgpu(_))
-    }
+/// The operations of a window renderer that only macOS has.
+pub trait WindowRendererExt {
+    fn layer(&self) -> Option<&CAMetalLayer>;
+    fn layer_ptr(&self) -> *mut CAMetalLayer;
+    fn presents_with_transaction(&self) -> bool;
+    fn set_presents_with_transaction(&mut self, presents_with_transaction: bool);
+    fn destroy(&mut self);
+    fn draw(&mut self, scene: &Scene);
+    #[cfg(any(test, feature = "test-support"))]
+    fn render_to_image(&mut self, scene: &Scene) -> Result<image::RgbaImage>;
+}
 
-    pub fn presents_with_transaction(&self) -> bool {
+impl WindowRendererExt for Renderer {
+    fn layer(&self) -> Option<&CAMetalLayer> {
         match self {
-            Self::Metal(renderer) => renderer.presents_with_transaction(),
-            Self::Wgpu(renderer) => renderer.layer.presentsWithTransaction(),
+            Self::Wgpu { target, .. } => Some(target),
+            Self::Native(renderer) => renderer.layer(),
         }
     }
 
-    pub fn layer(&self) -> Option<&CAMetalLayer> {
+    fn layer_ptr(&self) -> *mut CAMetalLayer {
         match self {
-            Self::Metal(renderer) => renderer.layer(),
-            Self::Wgpu(renderer) => Some(&renderer.layer),
+            Self::Wgpu { target, .. } => Retained::as_ptr(target).cast_mut(),
+            Self::Native(renderer) => renderer.layer_ptr(),
         }
     }
 
-    pub fn layer_ptr(&self) -> *mut CAMetalLayer {
+    fn presents_with_transaction(&self) -> bool {
         match self {
-            Self::Metal(renderer) => renderer.layer_ptr(),
-            Self::Wgpu(renderer) => Retained::as_ptr(&renderer.layer).cast_mut(),
+            Self::Wgpu { target, .. } => target.presentsWithTransaction(),
+            Self::Native(renderer) => renderer.presents_with_transaction(),
         }
     }
 
-    pub fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
         match self {
-            Self::Metal(renderer) => renderer.sprite_atlas().clone(),
-            Self::Wgpu(renderer) => renderer.renderer.sprite_atlas().clone(),
-        }
-    }
-
-    pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
-        match self {
-            Self::Metal(renderer) => {
-                renderer.set_presents_with_transaction(presents_with_transaction)
-            }
             // wgpu reads the flag of the layer at each frame and presents in the
             // transaction when it is set.
-            Self::Wgpu(renderer) => renderer
-                .layer
-                .setPresentsWithTransaction(presents_with_transaction),
-        }
-    }
-
-    pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
-        match self {
-            Self::Metal(renderer) => renderer.update_drawable_size(size),
-            Self::Wgpu(renderer) => renderer.renderer.update_drawable_size(size),
-        }
-    }
-
-    pub fn update_transparency(&mut self, transparent: bool) {
-        match self {
-            Self::Metal(renderer) => renderer.update_transparency(transparent),
-            // The surface configuration sets the opacity of the layer.
-            Self::Wgpu(renderer) => renderer.renderer.update_transparency(transparent),
-        }
-    }
-
-    pub fn destroy(&mut self) {
-        match self {
-            Self::Metal(renderer) => renderer.destroy(),
-            Self::Wgpu(renderer) => renderer.renderer.destroy(),
-        }
-    }
-
-    pub fn draw(&mut self, scene: &Scene) {
-        match self {
-            Self::Metal(renderer) => renderer.draw(scene),
-            Self::Wgpu(renderer) => {
-                renderer.renderer.draw(scene);
+            Self::Wgpu { target, .. } => {
+                target.setPresentsWithTransaction(presents_with_transaction)
             }
+            Self::Native(renderer) => {
+                renderer.set_presents_with_transaction(presents_with_transaction)
+            }
+        }
+    }
+
+    fn destroy(&mut self) {
+        match self {
+            Self::Wgpu { renderer, .. } => renderer.renderer_mut().destroy(),
+            Self::Native(renderer) => renderer.destroy(),
+        }
+    }
+
+    fn draw(&mut self, scene: &Scene) {
+        match self {
+            Self::Wgpu { renderer, .. } => renderer.draw(scene),
+            Self::Native(renderer) => renderer.draw(scene),
         }
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn render_to_image(&mut self, scene: &Scene) -> Result<RgbaImage> {
+    fn render_to_image(&mut self, scene: &Scene) -> Result<image::RgbaImage> {
         match self {
-            Self::Metal(renderer) => renderer.render_to_image(scene),
-            Self::Wgpu(_) => anyhow::bail!("The wgpu renderer renders to no image"),
+            Self::Wgpu { .. } => anyhow::bail!("The wgpu renderer renders to no image"),
+            Self::Native(renderer) => renderer.render_to_image(scene),
         }
     }
 }

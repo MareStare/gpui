@@ -3,6 +3,7 @@ use crate::{
     TISGetInputSourceProperty, TimerFrames, WindowFrameSource, events::platform_input_from_native,
     image_cursor, kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType,
     kTISTypeKeyboardInputMode, ns_string, pen::pen_event, renderer,
+    renderer::WindowRendererExt as _,
 };
 use anyhow::Result;
 use block2::RcBlock;
@@ -952,15 +953,16 @@ impl MacWindowState {
     }
 
     /// The options of the next frame. A window back on the screen presents the
-    /// scene that it drew off the screen.
+    /// scene that it drew off the screen. A window whose renderer recovered from
+    /// a lost device draws its scene again.
     fn frame_options(
-        &self,
+        &mut self,
         signal_at: Option<gpui_scheduler::Instant>,
         signal_source: FrameRequestSource,
     ) -> RequestFrameOptions {
         RequestFrameOptions {
             require_presentation: self.needs_present && self.is_on_screen(),
-            force_render: false,
+            force_render: self.renderer.take_force_render(),
             signal_at,
             signal_source,
         }
@@ -2468,7 +2470,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        self.0.lock().renderer.sprite_atlas().clone()
+        self.0.lock().renderer.sprite_atlas()
     }
 
     fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
@@ -2531,6 +2533,10 @@ impl PlatformWindow for MacWindow {
                 "cached_visible": state.cursor_visible.load(Ordering::Relaxed),
             },
         })
+    }
+
+    fn gpu_failure(&self) -> Option<gpui::GpuFailure> {
+        self.0.lock().renderer.gpu_failure()
     }
 
     fn draws_custom_surfaces(&self) -> bool {
@@ -3684,7 +3690,7 @@ fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
         }
     }
 
-    lock.renderer.update_drawable_size(drawable_size);
+    lock.renderer.resize(drawable_size);
 
     if let Some(mut callback) = lock.resize_callback.take() {
         let content_size = lock.content_size();
@@ -3895,7 +3901,7 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
 
     let scale_factor = lock.scale_factor();
     let drawable_size = new_size.to_device_pixels(scale_factor);
-    lock.renderer.update_drawable_size(drawable_size);
+    lock.renderer.resize(drawable_size);
 
     if let Some(mut callback) = lock.resize_callback.take() {
         let content_size = lock.content_size();
