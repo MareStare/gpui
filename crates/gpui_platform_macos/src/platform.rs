@@ -33,14 +33,14 @@ use objc2::{
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark,
     NSAppearanceNameVibrantLight, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationOcclusionState, NSControlStateValueOn, NSCursor, NSDocumentController,
-    NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel,
-    NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace, NSWorkspaceDidWakeNotification,
-    NSWorkspaceWillSleepNotification,
+    NSApplicationOcclusionState, NSControlStateValueOn, NSCursor, NSDocumentController, NSEvent,
+    NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK,
+    NSOpenPanel, NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace,
+    NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
-    NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSProcessInfo, NSString, NSURL,
-    NSUTF8StringEncoding,
+    NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSPoint, NSProcessInfo, NSString,
+    NSURL, NSUTF8StringEncoding,
 };
 use parking_lot::Mutex;
 use semver::Version;
@@ -70,6 +70,10 @@ unsafe fn build_classes() {
             let mut decl = ClassBuilder::new(c"GPUIApplication", class!(NSApplication))
                 .expect("failed to register GPUIApplication");
             decl.add_ivar::<*mut c_void>(MAC_PLATFORM_IVAR);
+            decl.add_method(
+                sel!(terminate:),
+                terminate as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+            );
             decl.register()
         }
     };
@@ -1443,6 +1447,55 @@ extern "C-unwind" fn will_terminate(this: &AnyObject, _: Sel, _: *mut AnyObject)
         drop(lock);
         callback();
         platform.0.lock().quit.get_or_insert(callback);
+    }
+}
+
+/// Quits the app. Each quit comes here: `Platform::quit`, the Dock menu and
+/// the system, such as at logout. The `terminate:` of AppKit posts
+/// `NSApplicationWillTerminateNotification`, which runs the quit callback,
+/// and then ends the process with `exit`, so the code after `run` never
+/// runs. This posts the notification and stops the run loop instead, and
+/// `run` returns. A headless platform runs no AppKit run loop, and a modal
+/// session takes the stop for itself, so both quit through the `terminate:`
+/// of AppKit.
+///
+/// The app delegate of GPUI has no `applicationShouldTerminate:`, so no
+/// delegate can cancel the quit.
+extern "C-unwind" fn terminate(this: &AnyObject, _: Sel, sender: *mut AnyObject) {
+    if let Some(app) = this.downcast_ref::<NSApplication>()
+        && app.isRunning()
+        && app.modalWindow().is_none()
+        // The run loop checks the stop only after it handles an event.
+        && let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined,
+            NSPoint::ZERO,
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            0,
+            0,
+            0,
+        )
+    {
+        // SAFETY: the notification center takes any name and object, and
+        // AppKit defines the name.
+        unsafe {
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![
+                center,
+                postNotificationName: objc2_app_kit::NSApplicationWillTerminateNotification,
+                object: this
+            ];
+        }
+        app.stop(None);
+        app.postEvent_atStart(&event, true);
+        return;
+    }
+    // SAFETY: `this` is the app, an instance of a subclass of
+    // `NSApplication`, and `terminate:` accepts any sender.
+    unsafe {
+        let _: () = msg_send![super(this, class!(NSApplication)), terminate: sender];
     }
 }
 
