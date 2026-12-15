@@ -1435,12 +1435,49 @@ struct PolychromeSprite {
     corner_radii: Corners,
 }
 
+// The most bilinear samples along each axis of a pixel. Up to 16 texels
+// per pixel, each texel of the pixel gets weight.
+const MAX_FOOTPRINT_SAMPLES: i32 = 8;
+
+// Averages a grid of bilinear samples that together cover the pixel. Where
+// a pixel spans r texels, the grid has ceil(r / 2) samples along each axis,
+// at the centers of equal cells of the pixel. Samples at most 2 texels apart
+// give weight to each texel of the pixel. The average weighs the color by
+// alpha. Each sample stays between `lo` and `hi`, the centers of the edge
+// texels of the tile, so no sample reads the texels next to the tile.
+fn sample_pixel_footprint(tile_position: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>) -> vec4<f32> {
+    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+    let dx = dpdx(tile_position);
+    let dy = dpdy(tile_position);
+    let texels = max(length(dx * atlas_size), length(dy * atlas_size));
+    let count = clamp(i32(ceil(texels * 0.5)), 1, MAX_FOOTPRINT_SAMPLES);
+    let cell = 1.0 / f32(count);
+    var color = vec3<f32>(0.0);
+    var alpha = 0.0;
+    for (var i = 0; i < count; i++) {
+        let offset_x = dx * ((f32(i) + 0.5) * cell - 0.5);
+        for (var j = 0; j < count; j++) {
+            let offset = offset_x + dy * ((f32(j) + 0.5) * cell - 0.5);
+            let position = clamp(tile_position + offset, lo, hi);
+            let tap = textureSampleLevel(t_sprite, s_sprite, position, 0.0);
+            color += tap.rgb * tap.a;
+            alpha += tap.a;
+        }
+    }
+    if (alpha <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(color / alpha, alpha * cell * cell);
+}
 
 struct PolySpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) sprite_id: u32,
     @location(2) @interpolate(flat) opacity: f32,
+    // The centers of the first and the last texels of the tile, as atlas
+    // coordinates: xy and zw.
+    @location(3) @interpolate(flat) tile_texel_centers: vec4<f32>,
 }
 
 @vertex
@@ -1455,12 +1492,22 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     let simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
     out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     out.opacity = sprite.opacity;
+    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+    let tile = sprite.tile.bounds;
+    out.tile_texel_centers = vec4<f32>(
+        (vec2<f32>(tile.origin) + 0.5) / atlas_size,
+        (vec2<f32>(tile.origin + tile.size) - 0.5) / atlas_size,
+    );
     return out;
 }
 
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    var color = textureSample(t_sprite, s_sprite, input.tile_position);
+    var color = sample_pixel_footprint(
+        input.tile_position,
+        input.tile_texel_centers.xy,
+        input.tile_texel_centers.zw,
+    );
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return blend_color(color, input.opacity);
     }

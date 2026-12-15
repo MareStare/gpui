@@ -1391,11 +1391,52 @@ struct PolychromeSprite {
     Corners corner_radii;
 };
 
+// The most bilinear samples along each axis of a pixel. Up to 16 texels
+// per pixel, each texel of the pixel gets weight.
+static const int MAX_FOOTPRINT_SAMPLES = 8;
+
+// Averages a grid of bilinear samples that together cover the pixel. Where
+// a pixel spans r texels, the grid has ceil(r / 2) samples along each axis,
+// at the centers of equal cells of the pixel. Samples at most 2 texels apart
+// give weight to each texel of the pixel. The average weighs the color by
+// alpha. Each sample stays between `lo` and `hi`, the centers of the edge
+// texels of the tile, so no sample reads the texels next to the tile.
+float4 sample_pixel_footprint(float2 tile_position, float2 lo, float2 hi) {
+    float2 atlas_size;
+    t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+    float2 dx = ddx(tile_position);
+    float2 dy = ddy(tile_position);
+    float texels = max(length(dx * atlas_size), length(dy * atlas_size));
+    int count = clamp(int(ceil(texels * 0.5)), 1, MAX_FOOTPRINT_SAMPLES);
+    float cell = 1.0 / float(count);
+    float3 color = float3(0.0, 0.0, 0.0);
+    float alpha = 0.0;
+    [loop]
+    for (int i = 0; i < count; i++) {
+        float2 offset_x = dx * ((float(i) + 0.5) * cell - 0.5);
+        [loop]
+        for (int j = 0; j < count; j++) {
+            float2 offset = offset_x + dy * ((float(j) + 0.5) * cell - 0.5);
+            float2 position = clamp(tile_position + offset, lo, hi);
+            float4 tap = t_sprite.SampleLevel(s_sprite, position, 0.0);
+            color += tap.rgb * tap.a;
+            alpha += tap.a;
+        }
+    }
+    if (alpha <= 0.0) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    return float4(color / alpha, alpha * cell * cell);
+}
+
 struct PolychromeSpriteFragmentInput {
     nointerpolation uint sprite_id: TEXCOORD0;
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float opacity: TEXCOORD1;
+    // The centers of the first and the last texels of the tile, as atlas
+    // coordinates: xy and zw.
+    nointerpolation float4 tile_texel_centers: TEXCOORD2;
 };
 
 StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
@@ -1414,11 +1455,18 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     bool simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.opacity = sprite.opacity;
+    float2 atlas_size;
+    t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+    AtlasBounds tile = sprite.tile.bounds;
+    output.tile_texel_centers = float4(
+        (float2(tile.origin) + 0.5) / atlas_size,
+        (float2(tile.origin + tile.size) - 0.5) / atlas_size);
     return output;
 }
 
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
-    float4 color = t_sprite.Sample(s_sprite, input.tile_position);
+    float4 color = sample_pixel_footprint(
+        input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return float4(color.rgb, color.a * input.opacity);
     }

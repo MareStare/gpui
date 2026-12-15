@@ -67,3 +67,7 @@ unicode-script.workspace = true
 [[bench]]
 name = "layout_line"
 harness = false
+
+[[test]]
+name = "sprite_tile"
+required-features = ["test-support"]
