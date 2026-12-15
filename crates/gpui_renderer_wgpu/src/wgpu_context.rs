@@ -1,4 +1,6 @@
 #[cfg(not(target_family = "wasm"))]
+use crate::adapter_policy::{AdapterPolicy, adapter_policy};
+#[cfg(not(target_family = "wasm"))]
 use crate::{WgpuRenderer, WgpuSurfaceConfig};
 #[cfg(not(target_family = "wasm"))]
 use anyhow::Context as _;
@@ -240,6 +242,7 @@ impl WgpuContext {
                     adapter_name.as_deref(),
                     device_id_filter,
                     None,
+                    None,
                 )?;
 
                 for adapter in adapters {
@@ -466,7 +469,11 @@ impl WgpuContext {
         Ok(PreparedWebGraphics { context, surface })
     }
 
-    async fn create_device(
+    /// Requests the device that the windows use on `adapter`, with the features and the
+    /// limits of the renderer. It also gives whether the device blends with two sources,
+    /// and the format of the color atlas. An app can test an adapter in a child process
+    /// with it, as a window would use the adapter.
+    pub async fn create_device(
         adapter: &wgpu::Adapter,
     ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
         let dual_source_blending = adapter
@@ -613,12 +620,18 @@ impl WgpuContext {
             log::info!("GPUI_DEVICE_ID filter: {:#06x}", device_id);
         }
 
+        let policy = adapter_policy();
         Self::sort_adapters(
             &mut adapters,
             adapter_name,
             device_id_filter,
             compositor_gpu,
+            policy,
         )?;
+        if let Some(policy) = policy {
+            let infos: Vec<_> = adapters.iter().map(wgpu::Adapter::get_info).collect();
+            policy.listed(&infos);
+        }
 
         // Log all available adapters (in sorted order)
         log::info!("Found {} GPU adapter(s):", adapters.len());
@@ -639,12 +652,7 @@ impl WgpuContext {
             let info = adapter.get_info();
 
             let named = adapter_name.is_some_and(|name| adapter_name_matches(&info.name, name));
-            if reject_software && info.device_type == wgpu::DeviceType::Cpu && !named {
-                log::info!(
-                    "Skipping software renderer: {} ({:?})",
-                    info.name,
-                    info.backend
-                );
+            if !admitted(&info, named, reject_software, policy) {
                 continue;
             }
 
@@ -672,6 +680,9 @@ impl WgpuContext {
                         info.backend,
                         e
                     );
+                    if let Some(policy) = policy {
+                        policy.failed(&info);
+                    }
                 }
             }
         }
@@ -683,9 +694,10 @@ impl WgpuContext {
     ///
     /// 1. WGPU_ADAPTER_NAME match: the name contains the value, case-insensitive
     /// 2. GPUI_DEVICE_ID match — explicit user override
-    /// 3. Compositor GPU match — the GPU the display server is rendering on
-    /// 4. Device type: see `device_type_priority`.
-    /// 5. Backend — prefer Vulkan/Metal/Dx12 over GL/etc.
+    /// 3. The adapter that the app policy prefers
+    /// 4. Compositor GPU match — the GPU the display server is rendering on
+    /// 5. Device type: see `device_type_priority`.
+    /// 6. Backend — prefer Vulkan/Metal/Dx12 over GL/etc.
     ///
     /// Fails when `adapter_name` matches no adapter.
     #[cfg(not(target_family = "wasm"))]
@@ -694,6 +706,7 @@ impl WgpuContext {
         adapter_name: Option<&str>,
         device_id_filter: Option<u32>,
         compositor_gpu: Option<&CompositorGpuHint>,
+        policy: Option<&dyn AdapterPolicy>,
     ) -> Result<(), ContextError> {
         if let Some(name) = adapter_name {
             log::info!("WGPU_ADAPTER_NAME filter: {name:?}");
@@ -710,6 +723,7 @@ impl WgpuContext {
                 adapter_name,
                 device_id_filter,
                 compositor_gpu,
+                policy,
                 cfg!(target_vendor = "apple"),
             )
         });
@@ -844,6 +858,35 @@ impl WgpuContext {
     }
 }
 
+/// Tells whether a window tries the adapter. A software adapter passes only when
+/// `WGPU_ADAPTER_NAME` names it or software is allowed. The policy sees only the
+/// adapters that pass that rule.
+#[cfg(not(target_family = "wasm"))]
+fn admitted(
+    info: &wgpu::AdapterInfo,
+    named: bool,
+    reject_software: bool,
+    policy: Option<&dyn AdapterPolicy>,
+) -> bool {
+    if reject_software && info.device_type == wgpu::DeviceType::Cpu && !named {
+        log::info!(
+            "Skipping software renderer: {} ({:?})",
+            info.name,
+            info.backend
+        );
+        return false;
+    }
+    if policy.is_some_and(|policy| !policy.admit(info, named)) {
+        log::info!(
+            "Skipping adapter that the app refused: {} ({:?})",
+            info.name,
+            info.backend
+        );
+        return false;
+    }
+    true
+}
+
 /// The sort key of an adapter: a lower key goes first.
 #[cfg(not(target_family = "wasm"))]
 fn adapter_rank(
@@ -851,8 +894,9 @@ fn adapter_rank(
     adapter_name: Option<&str>,
     device_id_filter: Option<u32>,
     compositor_gpu: Option<&CompositorGpuHint>,
+    policy: Option<&dyn AdapterPolicy>,
     prefer_integrated: bool,
-) -> (u8, u8, u8, u8, u8) {
+) -> (u8, u8, u8, u8, u8, u8) {
     let name_match =
         u8::from(!adapter_name.is_some_and(|name| adapter_name_matches(&info.name, name)));
     // Backends like OpenGL report device=0 for all adapters, so
@@ -862,6 +906,7 @@ fn adapter_rank(
         Some(id) if device_known && info.device == id => 0,
         _ => 1,
     };
+    let preferred = u8::from(!policy.is_some_and(|policy| policy.prefers(info)));
     let compositor_match: u8 = match compositor_gpu {
         Some(hint)
             if device_known && info.vendor == hint.vendor_id && info.device == hint.device_id =>
@@ -879,6 +924,7 @@ fn adapter_rank(
     (
         name_match,
         user_override,
+        preferred,
         compositor_match,
         type_priority,
         backend_priority,
@@ -980,9 +1026,68 @@ fn one_backend_each(backends: wgpu::Backends) -> Vec<wgpu::Backends> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CompositorGpuHint, DeviceErrorState, adapter_name_matches, adapter_rank,
+        CompositorGpuHint, DeviceErrorState, adapter_name_matches, adapter_rank, admitted,
         device_type_priority, one_backend_each, parse_pci_id,
     };
+    use crate::AdapterPolicy;
+    use parking_lot::Mutex;
+
+    /// A policy that refuses the adapters with one name, prefers the adapters with
+    /// another, and keeps the names it saw.
+    struct NamePolicy {
+        refused: &'static str,
+        preferred: &'static str,
+        seen: Mutex<Vec<(String, bool)>>,
+    }
+
+    impl NamePolicy {
+        fn new(refused: &'static str, preferred: &'static str) -> Self {
+            Self {
+                refused,
+                preferred,
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl AdapterPolicy for NamePolicy {
+        fn admit(&self, info: &wgpu::AdapterInfo, named: bool) -> bool {
+            self.seen.lock().push((info.name.clone(), named));
+            info.name != self.refused
+        }
+
+        fn failed(&self, _: &wgpu::AdapterInfo) {}
+
+        fn prefers(&self, info: &wgpu::AdapterInfo) -> bool {
+            info.name == self.preferred
+        }
+    }
+
+    #[test]
+    fn the_policy_sees_each_adapter_that_passes_the_software_rule() {
+        let adapter = |name: &str, device_type| wgpu::AdapterInfo {
+            name: name.to_owned(),
+            ..wgpu::AdapterInfo::new(device_type, wgpu::Backend::Vulkan)
+        };
+        let gpu = adapter("GPU", wgpu::DeviceType::DiscreteGpu);
+        let crashing = adapter("Crashing GPU", wgpu::DeviceType::IntegratedGpu);
+        let software = adapter("llvmpipe", wgpu::DeviceType::Cpu);
+        let policy = NamePolicy::new("Crashing GPU", "");
+
+        assert!(admitted(&gpu, false, true, Some(&policy)));
+        assert!(!admitted(&crashing, false, true, Some(&policy)));
+        assert!(!admitted(&software, false, true, Some(&policy)));
+        assert!(admitted(&software, true, true, Some(&policy)));
+        assert!(admitted(&crashing, false, true, None));
+        assert_eq!(
+            *policy.seen.lock(),
+            [
+                ("GPU".to_owned(), false),
+                ("Crashing GPU".to_owned(), false),
+                ("llvmpipe".to_owned(), true),
+            ]
+        );
+    }
 
     /// A hybrid laptop: the integrated GPU drives the display, the discrete GPU
     /// is idle.
@@ -1006,13 +1111,14 @@ mod tests {
             0x28e0,
             wgpu::DeviceType::DiscreteGpu,
         );
-        let first = |name, device_id_filter, hint: Option<&CompositorGpuHint>| {
+        let ranked = |name, device_id_filter, hint, policy: Option<&dyn AdapterPolicy>| {
             [&intel, &nvidia]
                 .into_iter()
-                .min_by_key(|info| adapter_rank(info, name, device_id_filter, hint, false))
+                .min_by_key(|info| adapter_rank(info, name, device_id_filter, hint, policy, false))
                 .unwrap()
                 .device
         };
+        let first = |name, device_id_filter, hint| ranked(name, device_id_filter, hint, None);
         let display = CompositorGpuHint {
             vendor_id: 0x8086,
             device_id: 0xa7a0,
@@ -1024,6 +1130,21 @@ mod tests {
         assert_eq!(first(Some("rtx"), None, Some(&display)), nvidia.device);
         assert_eq!(first(Some("uhd"), Some(0x28e0), None), intel.device);
         assert_eq!(first(Some("radeon"), None, None), nvidia.device);
+        let prefers_intel = NamePolicy::new("", "Intel(R) UHD Graphics");
+        let prefers_intel = Some(&prefers_intel as &dyn AdapterPolicy);
+        assert_eq!(ranked(None, None, None, prefers_intel), intel.device);
+        let prefers_nvidia = NamePolicy::new("", "NVIDIA GeForce RTX 4070 Laptop GPU");
+        let prefers_nvidia = Some(&prefers_nvidia as &dyn AdapterPolicy);
+        assert_eq!(
+            ranked(None, None, Some(&display), prefers_nvidia),
+            nvidia.device,
+            "the preference of the app goes before the display GPU"
+        );
+        assert_eq!(
+            ranked(None, Some(0x28e0), None, prefers_intel),
+            nvidia.device,
+            "ZED_DEVICE_ID goes before the preference of the app"
+        );
         assert!(adapter_name_matches(&intel.name, "intel(r) uhd"));
         assert!(!adapter_name_matches(&intel.name, "radeon"));
     }

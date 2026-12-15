@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+mod adapter_policy;
 mod cosmic_text_system;
 #[cfg(not(target_family = "wasm"))]
 mod device_retry;
@@ -11,6 +13,8 @@ mod wgpu_renderer;
 #[cfg(not(target_family = "wasm"))]
 mod window_renderer;
 
+#[cfg(not(target_family = "wasm"))]
+pub use adapter_policy::{AdapterPolicy, set_adapter_policy};
 pub use cosmic_text_system::*;
 pub use wgpu;
 pub use wgpu_atlas::*;
