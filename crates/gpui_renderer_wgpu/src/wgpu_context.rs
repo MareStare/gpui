@@ -135,26 +135,6 @@ impl WgpuContext {
         surface: &wgpu::Surface<'_>,
         config: &WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
-    ) -> anyhow::Result<Self> {
-        Self::new_with_options(instance, surface, config, compositor_gpu, false)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub fn new_rejecting_software(
-        instance: wgpu::Instance,
-        surface: &wgpu::Surface<'_>,
-        config: &WgpuSurfaceConfig,
-        compositor_gpu: Option<CompositorGpuHint>,
-    ) -> anyhow::Result<Self> {
-        Self::new_with_options(instance, surface, config, compositor_gpu, true)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn new_with_options(
-        instance: wgpu::Instance,
-        surface: &wgpu::Surface<'_>,
-        config: &WgpuSurfaceConfig,
-        compositor_gpu: Option<CompositorGpuHint>,
         reject_software: bool,
     ) -> anyhow::Result<Self> {
         let device_id_filter = Self::device_id_filter();
@@ -201,7 +181,8 @@ impl WgpuContext {
     }
 
     /// The instance of all headless devices of the process. It has each backend, so that a
-    /// headless device can draw on macOS and Windows too.
+    /// headless device can draw on macOS and Windows too. `WGPU_BACKEND` overrides the
+    /// backends.
     ///
     /// A second instance can crash the Vulkan loader. The loader changes the driver
     /// list of an instance as it creates the instance and as it first lists its physical
@@ -211,8 +192,10 @@ impl WgpuContext {
     /// <https://github.com/KhronosGroup/Vulkan-Loader/blob/32fcb949e253cbeb40cda7ea76122b492db579ae/loader/loader.c#L1628-L1650>
     #[cfg(any(test, headless_renderer))]
     pub(crate) fn headless_instance() -> wgpu::Instance {
-        static INSTANCE: std::sync::LazyLock<wgpu::Instance> =
-            std::sync::LazyLock::new(|| WgpuContext::instance_of(wgpu::Backends::all(), None));
+        static INSTANCE: std::sync::LazyLock<wgpu::Instance> = std::sync::LazyLock::new(|| {
+            let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all());
+            WgpuContext::instance(None, backends)
+        });
         INSTANCE.clone()
     }
 
@@ -502,15 +485,30 @@ impl WgpuContext {
         ))
     }
 
+    /// The groups of backends to try in turn. `WGPU_BACKEND` overrides the backends, e.g.
+    /// `dx12` or `vulkan`.
+    ///
+    /// On Windows, each backend gets an instance of its own, also the backends of
+    /// `WGPU_BACKEND`. The NVIDIA driver can crash the process when an instance with the
+    /// Vulkan and DX12 backends drops after it made a device: a driver thread that starts
+    /// late jumps through freed state. DX12 comes before Vulkan. The window manager of
+    /// Windows composes DXGI swapchains, and Vulkan drivers present to a window on their
+    /// own path. On a display of an NVIDIA GPU, that path shows black frames while the
+    /// window moves. A DX12 start costs 200 to 400 ms more on an integrated GPU.
     #[cfg(not(target_family = "wasm"))]
-    pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
-        Self::instance_of(wgpu::Backends::VULKAN | wgpu::Backends::GL, display)
+    pub fn backend_groups() -> Vec<wgpu::Backends> {
+        let from_env = wgpu::Backends::from_env();
+        if cfg!(windows) {
+            one_backend_each(from_env.unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN))
+        } else {
+            vec![from_env.unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::GL)]
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn instance_of(
-        backends: wgpu::Backends,
+    pub fn instance(
         display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
+        backends: wgpu::Backends,
     ) -> wgpu::Instance {
         // The renderer makes no indirect draws. Indirect call validation costs a compute
         // pipeline at device creation and, on DX12, three command signatures for each
@@ -523,7 +521,7 @@ impl WgpuContext {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
             flags,
-            backend_options: wgpu::BackendOptions::default(),
+            backend_options: wgpu::BackendOptions::from_env_or_default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display,
         })
@@ -821,9 +819,50 @@ fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     u32::from_str_radix(id, 16).context("parsing PCI ID as hex")
 }
 
+/// Each backend of `backends` as a group of its own: DX12, Vulkan and GL first, then the
+/// others.
+#[cfg(not(target_family = "wasm"))]
+fn one_backend_each(backends: wgpu::Backends) -> Vec<wgpu::Backends> {
+    const PREFERRED: [wgpu::Backends; 3] = [
+        wgpu::Backends::DX12,
+        wgpu::Backends::VULKAN,
+        wgpu::Backends::GL,
+    ];
+    let mut groups: Vec<_> = backends.iter().collect();
+    groups.sort_by_key(|group| {
+        PREFERRED
+            .iter()
+            .position(|preferred| preferred == group)
+            .unwrap_or(PREFERRED.len())
+    });
+    groups
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DeviceErrorState, parse_pci_id};
+    use super::{DeviceErrorState, one_backend_each, parse_pci_id};
+
+    #[test]
+    fn each_backend_gets_an_instance_of_its_own() {
+        use wgpu::Backends;
+        assert_eq!(
+            one_backend_each(Backends::DX12 | Backends::VULKAN),
+            [Backends::DX12, Backends::VULKAN]
+        );
+        assert_eq!(
+            one_backend_each(Backends::all()),
+            [
+                Backends::DX12,
+                Backends::VULKAN,
+                Backends::GL,
+                Backends::NOOP,
+                Backends::METAL,
+                Backends::BROWSER_WEBGPU,
+            ]
+        );
+        assert_eq!(one_backend_each(Backends::DX12), [Backends::DX12]);
+        assert!(one_backend_each(Backends::empty()).is_empty());
+    }
 
     #[test]
     fn device_errors_are_observed_independently() {
