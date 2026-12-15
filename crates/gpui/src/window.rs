@@ -1074,6 +1074,9 @@ pub(crate) struct Frame {
     pub(crate) painted_images: Vec<RenderImageParams>,
     /// The areas that the tooltips of this frame show in. With none, they show anywhere.
     pub(crate) tooltip_confines: Vec<Bounds<Pixels>>,
+    /// The tooltip requests and confines of the frame that count start at this index. A prompt
+    /// sets it, so that only the elements of the prompt show tooltips.
+    pub(crate) tooltip_floor: PrepaintStateIndex,
     /// The count of the one-shot animations and springs that the frame draws
     /// before their end.
     pub(crate) animations: usize,
@@ -1138,6 +1141,7 @@ impl Frame {
             cursor_styles: Vec::new(),
             painted_images: Vec::new(),
             tooltip_confines: Vec::new(),
+            tooltip_floor: PrepaintStateIndex::default(),
             animations: 0,
 
             #[cfg(any(test, feature = "test-support"))]
@@ -1165,6 +1169,7 @@ impl Frame {
         self.cursor_styles.clear();
         self.painted_images.clear();
         self.tooltip_confines.clear();
+        self.tooltip_floor = PrepaintStateIndex::default();
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
@@ -4199,7 +4204,7 @@ impl Window {
             DrawPhase::Prepaint => &self.next_frame,
             DrawPhase::None | DrawPhase::Focus | DrawPhase::Paint => &self.rendered_frame,
         };
-        let confines = &frame.tooltip_confines;
+        let confines = &frame.tooltip_confines[frame.tooltip_floor.tooltip_confines_index..];
         confines.is_empty()
             || confines
                 .iter()
@@ -4570,6 +4575,7 @@ impl Window {
         let mut active_drag_element = None;
         let mut tooltip_element = None;
         if let Some(prompt) = self.prompt.take() {
+            self.next_frame.tooltip_floor = self.prepaint_index();
             let mut element = prompt.view.any_view().into_any_element();
             let prompt_layout_id = element.request_layout(self, cx);
             self.layout_engine
@@ -4579,6 +4585,7 @@ impl Window {
             element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
             prompt_element = Some(element);
             self.prompt = Some(prompt);
+            tooltip_element = self.prepaint_tooltip(cx);
         } else if let Some(active_drag) = cx.active_drag.take() {
             let mut element = active_drag.view.clone().into_any_element();
             let offset = self.mouse_position() - active_drag.cursor_offset;
@@ -4606,7 +4613,8 @@ impl Window {
             prompt_element.paint(self, cx);
         } else if let Some(mut drag_element) = active_drag_element {
             drag_element.paint(self, cx);
-        } else if let Some(mut tooltip_element) = tooltip_element {
+        }
+        if let Some(mut tooltip_element) = tooltip_element {
             tooltip_element.paint(self, cx);
         }
 
@@ -4651,6 +4659,7 @@ impl Window {
 
     fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<AnyElement> {
         let mut shown = None;
+        let floor = self.next_frame.tooltip_floor.tooltips_index;
         // Use indexing instead of iteration to avoid borrowing self for the duration of the loop.
         for tooltip_request_index in (0..self.next_frame.tooltip_requests.len()).rev() {
             let Some(Some(tooltip_request)) = self
@@ -4662,9 +4671,10 @@ impl Window {
                 log::error!("Unexpectedly absent TooltipRequest");
                 continue;
             };
-            if shown.is_some() {
-                // A tooltip under the one that shows only updates its state. When its element
-                // lost the pointer, it hides, so it does not show again later at a stale place.
+            if shown.is_some() || tooltip_request_index < floor {
+                // A tooltip under the one that shows, or under a prompt, only updates its state.
+                // When its element lost the pointer, it hides, so it does not show again later at
+                // a stale place.
                 (tooltip_request.tooltip.check_visible_and_update)(None, self, cx);
                 continue;
             }
