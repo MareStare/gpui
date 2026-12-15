@@ -1113,6 +1113,9 @@ pub(crate) struct Frame {
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds_records: Vec<(String, Bounds<Pixels>)>,
+    /// Each quad as its element painted it, before the scene splits it.
+    #[cfg(any(test, feature = "test-support"))]
+    painted_quads: Vec<Quad>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1138,6 +1141,8 @@ pub(crate) struct PaintIndex {
     scene_index: usize,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds_index: usize,
+    #[cfg(any(test, feature = "test-support"))]
+    painted_quads_index: usize,
     mouse_listeners_index: usize,
     input_handlers_index: usize,
     cursor_styles_index: usize,
@@ -1188,6 +1193,8 @@ impl Frame {
             debug_bounds: FxHashMap::default(),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds_records: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            painted_quads: Vec::new(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -1223,6 +1230,7 @@ impl Frame {
         {
             self.debug_bounds.clear();
             self.debug_bounds_records.clear();
+            self.painted_quads.clear();
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -3729,13 +3737,15 @@ impl Window {
         &self.rendered_frame.scene
     }
 
-    /// Returns the quads in the most recently rendered frame's scene, so tests can assert on
-    /// painted output without rasterizing the frame. Quad bounds are in scaled pixels and are
-    /// not clipped; each quad carries the content mask it will be clipped to when drawn. Quads
-    /// whose bounds don't intersect their content mask are culled at paint time and won't appear.
+    /// Returns the quads of the most recently rendered frame, so tests can assert on
+    /// painted output without rasterizing the frame. Each quad is the one that its element
+    /// painted, before the scene splits it into an interior and border strips. Quad bounds
+    /// are in scaled pixels and are not clipped; each quad carries the content mask it will
+    /// be clipped to when drawn. Quads whose bounds don't intersect their content mask are
+    /// culled at paint time and won't appear.
     #[cfg(any(test, feature = "test-support"))]
     pub fn painted_quads(&self) -> Vec<Quad> {
-        self.rendered_frame.scene.quads.clone()
+        self.rendered_frame.painted_quads.clone()
     }
 
     /// Returns the underlines in the most recently rendered frame's scene.
@@ -5096,6 +5106,8 @@ impl Window {
             scene_index: self.next_frame.scene.len(),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
+            #[cfg(any(test, feature = "test-support"))]
+            painted_quads_index: self.next_frame.painted_quads.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
@@ -5116,6 +5128,11 @@ impl Window {
             self.next_frame
                 .record_debug_bounds(selector.clone(), *bounds);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        self.next_frame.painted_quads.extend_from_slice(
+            &self.rendered_frame.painted_quads
+                [range.start.painted_quads_index..range.end.painted_quads_index],
+        );
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
@@ -5835,6 +5852,10 @@ impl Window {
             quad.border_widths != Edges::default() && !quad.border_color.is_transparent();
         if !has_background && !has_border {
             return;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if !crate::Primitive::Quad(quad).clipped_bounds().is_empty() {
+            self.next_frame.painted_quads.push(quad);
         }
 
         let is_rectangle =
@@ -9825,6 +9846,62 @@ mod tests {
             .update(cx, |_, window, _| window.bounds().size)
             .unwrap();
         assert_eq!(opened_size, new_size);
+    }
+
+    struct BorderedQuadTestView;
+
+    impl Render for BorderedQuadTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().child(
+                div()
+                    .absolute()
+                    .left(px(40.))
+                    .top(px(30.))
+                    .size(px(20.))
+                    .border_2()
+                    .border_color(hsla(0., 1., 0.5, 1.))
+                    .bg(hsla(0.5, 1., 0.5, 1.)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_painted_quads_give_a_bordered_quad_before_the_split(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| BorderedQuadTestView);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            let quads = window
+                .painted_quads()
+                .into_iter()
+                .map(|quad| {
+                    (
+                        quad.bounds.map(|value| px(value.0 / scale)),
+                        quad.border_widths.map(|value| px(value.0 / scale)),
+                        quad.background.as_solid(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let bounds = Bounds::new(point(px(40.), px(30.)), size(px(20.), px(20.)));
+            // The element paints its background and its border as two quads.
+            assert_eq!(
+                quads,
+                [
+                    (
+                        bounds,
+                        crate::Edges::default(),
+                        Some(hsla(0.5, 1., 0.5, 1.)),
+                    ),
+                    (
+                        bounds,
+                        crate::Edges::all(px(2.)),
+                        Some(hsla(0., 1., 0.5, 0.))
+                    ),
+                ]
+            );
+            assert!(window.rendered_frame.scene.quads.len() > quads.len());
+        })
+        .unwrap();
     }
 
     struct ShadowedBox;
