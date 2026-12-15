@@ -108,6 +108,7 @@ pub(crate) struct PlatformHandlers {
     pub(crate) validate_app_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     pub(crate) keyboard_layout_change: Option<Box<dyn FnMut()>>,
     pub(crate) text_scale_factor_change: Option<Box<dyn FnMut()>>,
+    pub(crate) reduce_motion_change: Option<Box<dyn FnMut()>>,
     pub(crate) system_sleep: Option<Box<dyn FnMut()>>,
     pub(crate) system_wake: Option<Box<dyn FnMut()>>,
     pub(crate) power_mode_change: Option<Box<dyn FnMut()>>,
@@ -134,6 +135,8 @@ pub(crate) struct LinuxCommon {
     pub(crate) auto_hide_scrollbars: bool,
     pub(crate) button_layout: WindowButtonLayout,
     pub(crate) text_scale_factor: f32,
+    /// The `reduced-motion` setting of the desktop portal, once it is read.
+    pub(crate) reduce_motion: Option<bool>,
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
     pub(crate) menus: Vec<OwnedMenu>,
@@ -185,6 +188,7 @@ impl LinuxCommon {
             auto_hide_scrollbars: false,
             button_layout: WindowButtonLayout::linux_default(),
             text_scale_factor: 1.0,
+            reduce_motion: None,
             callbacks,
             signal,
             menus: Vec::new(),
@@ -264,8 +268,7 @@ impl LinuxCommon {
         Ok(())
     }
 
-    /// Runs the app's power callback, without `common` borrowed, since the callback
-    /// can call back into the platform.
+    /// Runs the app's power callback.
     fn handle_system_power_event(common: &RefCell<Self>, event: SystemPowerEvent) {
         if let SystemPowerEvent::ModeChanged(mode) = event {
             let mut common = common.borrow_mut();
@@ -274,21 +277,37 @@ impl LinuxCommon {
             }
             common.power_mode = mode;
         }
-        fn slot(
-            callbacks: &mut PlatformHandlers,
-            event: SystemPowerEvent,
-        ) -> &mut Option<Box<dyn FnMut()>> {
+        Self::run_callback(
+            common,
             match event {
-                SystemPowerEvent::Sleep => &mut callbacks.system_sleep,
-                SystemPowerEvent::Wake => &mut callbacks.system_wake,
-                SystemPowerEvent::ModeChanged(_) => &mut callbacks.power_mode_change,
-            }
+                SystemPowerEvent::Sleep => |callbacks| &mut callbacks.system_sleep,
+                SystemPowerEvent::Wake => |callbacks| &mut callbacks.system_wake,
+                SystemPowerEvent::ModeChanged(_) => |callbacks| &mut callbacks.power_mode_change,
+            },
+        );
+    }
+
+    /// Stores the reduced-motion setting of the desktop and tells the app when it changes.
+    #[cfg_attr(not(any(feature = "wayland", feature = "x11")), allow(dead_code))]
+    pub(crate) fn set_reduce_motion(common: &RefCell<Self>, reduce_motion: bool) {
+        if common.borrow().reduce_motion == Some(reduce_motion) {
+            return;
         }
-        let callback = slot(&mut common.borrow_mut().callbacks, event).take();
+        common.borrow_mut().reduce_motion = Some(reduce_motion);
+        Self::run_callback(common, |callbacks| &mut callbacks.reduce_motion_change);
+    }
+
+    /// Runs the app callback in `slot` without `common` borrowed, since the callback can call
+    /// back into the platform.
+    fn run_callback(
+        common: &RefCell<Self>,
+        slot: fn(&mut PlatformHandlers) -> &mut Option<Box<dyn FnMut()>>,
+    ) {
+        let callback = slot(&mut common.borrow_mut().callbacks).take();
         if let Some(mut callback) = callback {
             callback();
             let mut common = common.borrow_mut();
-            let slot = slot(&mut common.callbacks, event);
+            let slot = slot(&mut common.callbacks);
             // The callback may have replaced itself.
             if slot.is_none() {
                 *slot = Some(callback);
@@ -1193,6 +1212,14 @@ impl Platform for LinuxPlatform {
         self.with_common(|common| common.callbacks.text_scale_factor_change = Some(callback));
     }
 
+    fn reduce_motion(&self) -> Option<bool> {
+        self.with_common(|common| common.reduce_motion)
+    }
+
+    fn on_reduce_motion_change(&self, callback: Box<dyn FnMut()>) {
+        self.with_common(|common| common.callbacks.reduce_motion_change = Some(callback));
+    }
+
     fn register_url_scheme(&self, _: &str) -> Task<anyhow::Result<()>> {
         Task::ready(Err(anyhow!("register_url_scheme unimplemented")))
     }
@@ -1848,6 +1875,33 @@ mod tests {
             *calls.borrow(),
             [(PowerMode::LowPower, false), (PowerMode::Balanced, true)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_reduce_motion_callback_runs_once_per_change() -> anyhow::Result<()> {
+        let event_loop = EventLoop::<()>::try_new()?;
+        let (common, _, _) = LinuxCommon::new(event_loop.get_signal());
+        let common = Rc::new(RefCell::new(common));
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        common.borrow_mut().callbacks.reduce_motion_change = Some(Box::new({
+            let common = Rc::downgrade(&common);
+            let calls = calls.clone();
+            move || {
+                // The callback reads the platform, as the app does.
+                let common = common.upgrade().expect("common is alive");
+                calls.borrow_mut().push(common.borrow().reduce_motion);
+            }
+        }));
+        assert_eq!(
+            common.borrow().reduce_motion,
+            None,
+            "unknown until the portal answers"
+        );
+        for reduce_motion in [false, false, true, true, false] {
+            LinuxCommon::set_reduce_motion(&common, reduce_motion);
+        }
+        assert_eq!(*calls.borrow(), [Some(false), Some(true), Some(false)]);
         Ok(())
     }
 

@@ -20,7 +20,7 @@ use gpui::{
 };
 use gpui_platform_apple::{
     keychain,
-    process_info::{self, ProcessInfoObserver},
+    process_info::{self, NotificationObserver},
 };
 use gpui_util::{ResultExt, new_std_command};
 use itertools::Itertools;
@@ -36,7 +36,8 @@ use objc2_app_kit::{
     NSApplicationOcclusionState, NSControlStateValueOn, NSCursor, NSDocumentController, NSEvent,
     NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK,
     NSOpenPanel, NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace,
-    NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
+    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
+    NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSPoint, NSProcessInfo, NSString,
@@ -182,8 +183,9 @@ pub(crate) struct MacPlatformState {
     find_pasteboard: Option<Pasteboard>,
     reopen: Option<Box<dyn FnMut()>>,
     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
-    thermal_observer: Option<ProcessInfoObserver>,
-    power_mode_observer: Option<ProcessInfoObserver>,
+    thermal_observer: Option<NotificationObserver>,
+    power_mode_observer: Option<NotificationObserver>,
+    reduce_motion_observer: Option<NotificationObserver>,
     on_displays_changed: Option<Box<dyn FnMut()>>,
     on_system_sleep: Option<Box<dyn FnMut()>>,
     on_system_wake: Option<Box<dyn FnMut()>>,
@@ -262,6 +264,7 @@ impl MacPlatform {
             on_keyboard_layout_change: None,
             thermal_observer: None,
             power_mode_observer: None,
+            reduce_motion_observer: None,
             on_displays_changed: None,
             on_system_sleep: None,
             on_system_wake: None,
@@ -1076,6 +1079,22 @@ impl Platform for MacPlatform {
     fn on_system_sleep(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().on_system_sleep = Some(callback);
         self.ensure_system_power_observers();
+    }
+
+    fn reduce_motion(&self) -> Option<bool> {
+        Some(NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion())
+    }
+
+    fn on_reduce_motion_change(&self, callback: Box<dyn FnMut()>) {
+        let observer = NotificationObserver::new(
+            NSWorkspace::sharedWorkspace().notificationCenter(),
+            // SAFETY: AppKit defines this name, and it is immutable.
+            unsafe { NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification },
+            None,
+            &self.foreground_executor(),
+            callback,
+        );
+        self.0.lock().reduce_motion_observer = Some(observer);
     }
 
     fn on_power_mode_change(&self, callback: Box<dyn FnMut()>) {

@@ -2,7 +2,7 @@
 //!
 //! This module uses the [ashpd] crate
 
-use ashpd::desktop::settings::{ColorScheme, Settings};
+use ashpd::desktop::settings::{ColorScheme, ReducedMotion, Settings};
 use calloop::channel::{Channel, Sender};
 use calloop::{EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
 use futures::future::BoxFuture;
@@ -19,6 +19,7 @@ pub enum Event {
     ButtonLayout(String),
     #[cfg_attr(feature = "x11", allow(dead_code))]
     TextScaleFactor(f32),
+    ReduceMotion(bool),
 }
 
 /// Forwards desktop settings from the portal to the event loop.
@@ -84,6 +85,10 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         }
     }
 
+    if let Ok(initial_motion) = settings.reduced_motion().await {
+        sender.send(Event::ReduceMotion(reduces_motion(initial_motion)))?;
+    }
+
     // Each listener runs until its stream or the channel closes. They're joined rather than
     // spawned, so that cancelling this future cancels them all.
     let mut listeners: Vec<BoxFuture<'_, anyhow::Result<()>>> = Vec::new();
@@ -140,6 +145,16 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
                 if let Some(scale) = text_scale_factor(scale?) {
                     sender.send(Event::TextScaleFactor(scale))?;
                 }
+            }
+            anyhow::Ok(())
+        }));
+    }
+
+    if let Ok(mut motion_changed) = settings.receive_reduced_motion_changed().await {
+        let sender = sender.clone();
+        listeners.push(Box::pin(async move {
+            while let Some(motion) = motion_changed.next().await {
+                sender.send(Event::ReduceMotion(reduces_motion(motion)))?;
             }
             anyhow::Ok(())
         }));
@@ -220,6 +235,13 @@ fn text_scale_factor(value: f64) -> Option<f32> {
         return None;
     }
     Some((value as f32).clamp(MIN_TEXT_SCALE_FACTOR, MAX_TEXT_SCALE_FACTOR))
+}
+
+fn reduces_motion(motion: ReducedMotion) -> bool {
+    match motion {
+        ReducedMotion::ReducedMotion => true,
+        ReducedMotion::NoPreference => false,
+    }
 }
 
 fn window_appearance_from_color_scheme(cs: ColorScheme) -> WindowAppearance {

@@ -631,6 +631,10 @@ impl X11Client {
                             // noop, the desktop already folds this into `Xft.dpi`, which
                             // the scale factor comes from.
                         }
+                        XDPEvent::ReduceMotion(reduce_motion) => {
+                            let common = client.0.borrow().common.clone();
+                            LinuxCommon::set_reduce_motion(&common, reduce_motion);
+                        }
                     }
                 }
             })

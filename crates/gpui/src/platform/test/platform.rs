@@ -34,6 +34,8 @@ pub(crate) struct TestPlatform {
     pub(crate) active_window: RefCell<Option<TestWindow>>,
     displays: RefCell<Vec<TestDisplay>>,
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
+    reduce_motion: Cell<Option<bool>>,
+    reduce_motion_change_callback: RefCell<Option<Box<dyn FnMut()>>>,
     active_cursor: Mutex<CursorStyle>,
     current_clipboard_item: Mutex<Option<ClipboardItem>>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -197,6 +199,19 @@ impl TestPlatform {
         self.report_displays_changed();
     }
 
+    /// Changes the reduced-motion preference of the fake operating system.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn simulate_system_reduce_motion(&self, reduce_motion: Option<bool>) {
+        self.reduce_motion.set(reduce_motion);
+        let callback = self.reduce_motion_change_callback.borrow_mut().take();
+        if let Some(mut callback) = callback {
+            callback();
+            self.reduce_motion_change_callback
+                .borrow_mut()
+                .get_or_insert(callback);
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     fn report_displays_changed(&self) {
         let callback = self.displays_changed_callback.borrow_mut().take();
@@ -252,6 +267,8 @@ impl TestPlatform {
             active_cursor: Default::default(),
             displays: RefCell::new(vec![TestDisplay::new()]),
             displays_changed_callback: Default::default(),
+            reduce_motion: Cell::new(None),
+            reduce_motion_change_callback: Default::default(),
             active_window: Default::default(),
             expect_restart: Default::default(),
             current_clipboard_item: Mutex::new(None),
@@ -588,6 +605,14 @@ impl Platform for TestPlatform {
 
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
         *self.displays_changed_callback.borrow_mut() = Some(callback);
+    }
+
+    fn reduce_motion(&self) -> Option<bool> {
+        self.reduce_motion.get()
+    }
+
+    fn on_reduce_motion_change(&self, callback: Box<dyn FnMut()>) {
+        *self.reduce_motion_change_callback.borrow_mut() = Some(callback);
     }
 
     fn is_screen_capture_supported(&self) -> bool {

@@ -961,6 +961,21 @@ enum PlatformOwnedDragState {
     RestoredInSourceWindow,
 }
 
+/// The reduced-motion preference of the operating system and of the app.
+#[derive(Clone, Copy)]
+struct ReduceMotion {
+    /// The last value that the platform reported.
+    system: bool,
+    /// The value that the app chose, which wins over `system`.
+    app: Option<bool>,
+}
+
+impl ReduceMotion {
+    fn effective(self) -> bool {
+        self.app.unwrap_or(self.system)
+    }
+}
+
 /// Contains the state of the full application, and passed as a reference to a variety of callbacks.
 /// Other [Context] derefs to this type.
 /// You need a reference to an `App` to access the state of a [Entity].
@@ -1058,7 +1073,7 @@ pub struct App {
     pub(crate) window_update_stack: Vec<WindowUpdateEntry>,
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
-    pub(crate) reduce_motion: bool,
+    reduce_motion: ReduceMotion,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     power_mode: PowerMode,
@@ -1104,6 +1119,10 @@ impl App {
         let keyboard_layout = platform.keyboard_layout();
         let keyboard_mapper = platform.keyboard_mapper();
         let power_mode = platform.power_mode();
+        let reduce_motion = ReduceMotion {
+            system: platform.reduce_motion().unwrap_or(false),
+            app: None,
+        };
 
         #[cfg(any(test, gpui_leak_detection))]
         let _ref_counts = entities.ref_counts_drop_handle();
@@ -1179,7 +1198,7 @@ impl App {
                 quit_mode: QuitMode::default(),
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
-                reduce_motion: false,
+                reduce_motion,
                 synced_animation_epoch,
                 power_mode,
                 accessibility_force_disabled: false,
@@ -1292,6 +1311,19 @@ impl App {
                             .clone()
                             .retain(|callback| callback(cx));
                     });
+                }
+            }
+        }));
+
+        platform.on_reduce_motion_change(Box::new({
+            let app = Rc::downgrade(&app);
+            move || {
+                if let Some(app) = app.upgrade() {
+                    let system = app.borrow().platform.reduce_motion();
+                    if let Some(system) = system {
+                        app.borrow_mut()
+                            .update(|cx| cx.update_reduce_motion(|state| state.system = system));
+                    }
                 }
             }
         }));
@@ -1518,15 +1550,34 @@ impl App {
 
     /// Returns whether non-essential animations (e.g. loading spinners) should
     /// be rendered in a static state instead of animating.
+    ///
+    /// This is the value of [`App::set_reduce_motion`] when the app has set
+    /// one. Otherwise it is the reduced-motion preference of the operating
+    /// system, or `false` when the platform cannot tell.
     pub fn reduce_motion(&self) -> bool {
-        self.reduce_motion
+        self.reduce_motion.effective()
     }
 
     /// Sets whether non-essential animations (e.g. loading spinners) should be
     /// rendered in a static state instead of animating.
+    ///
+    /// This value wins over the preference of the operating system until
+    /// [`App::follow_system_reduce_motion`] is called.
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
-        if self.reduce_motion != reduce_motion {
-            self.reduce_motion = reduce_motion;
+        self.update_reduce_motion(|state| state.app = Some(reduce_motion));
+    }
+
+    /// Drops the value of [`App::set_reduce_motion`], so that
+    /// [`App::reduce_motion`] follows the preference of the operating system
+    /// again.
+    pub fn follow_system_reduce_motion(&mut self) {
+        self.update_reduce_motion(|state| state.app = None);
+    }
+
+    fn update_reduce_motion(&mut self, update: impl FnOnce(&mut ReduceMotion)) {
+        let before = self.reduce_motion.effective();
+        update(&mut self.reduce_motion);
+        if self.reduce_motion.effective() != before {
             self.refresh_windows();
         }
     }
@@ -4408,6 +4459,56 @@ mod test {
 
         let (_, restart_arguments) = restart.await.expect("restart was not requested");
         assert_eq!(restart_arguments, arguments);
+    }
+
+    #[gpui::test]
+    fn reduce_motion_follows_the_system_until_the_app_sets_it(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        struct Counter(Rc<Cell<usize>>);
+        impl Render for Counter {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                Empty
+            }
+        }
+        cx.add_window({
+            let renders = renders.clone();
+            move |_, _| Counter(renders)
+        });
+        cx.run_until_parked();
+        let redraws = || {
+            cx.run_until_parked();
+            renders.replace(0)
+        };
+        redraws();
+
+        cx.update(|cx| assert!(!cx.reduce_motion()));
+        cx.simulate_system_reduce_motion(Some(true));
+        cx.update(|cx| assert!(cx.reduce_motion()));
+        assert!(redraws() > 0);
+
+        // The platform cannot tell: the last value stays.
+        cx.simulate_system_reduce_motion(None);
+        cx.update(|cx| assert!(cx.reduce_motion()));
+        assert_eq!(redraws(), 0);
+
+        // A choice of the app equal to the system value still wins.
+        cx.update(|cx| cx.set_reduce_motion(true));
+        assert_eq!(redraws(), 0);
+        cx.simulate_system_reduce_motion(Some(false));
+        cx.update(|cx| assert!(cx.reduce_motion()));
+        assert_eq!(redraws(), 0);
+
+        cx.update(|cx| cx.set_reduce_motion(false));
+        cx.simulate_system_reduce_motion(Some(true));
+        cx.update(|cx| assert!(!cx.reduce_motion()));
+        assert!(redraws() > 0);
+
+        cx.update(|cx| cx.follow_system_reduce_motion());
+        cx.update(|cx| assert!(cx.reduce_motion()));
+        assert!(redraws() > 0);
+        cx.simulate_system_reduce_motion(Some(false));
+        cx.update(|cx| assert!(!cx.reduce_motion()));
     }
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {

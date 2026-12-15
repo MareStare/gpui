@@ -478,6 +478,16 @@ pub trait Platform: 'static {
 
     fn on_text_scale_factor_change(&self, _callback: Box<dyn FnMut()>) {}
 
+    /// Returns whether the user asked the operating system to reduce motion,
+    /// or `None` when the platform cannot tell.
+    fn reduce_motion(&self) -> Option<bool> {
+        None
+    }
+
+    /// Registers a callback invoked when the value of
+    /// [`Platform::reduce_motion`] changes.
+    fn on_reduce_motion_change(&self, _callback: Box<dyn FnMut()>) {}
+
     fn open_url(&self, url: &str);
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>);
     fn register_url_scheme(&self, url: &str) -> Task<Result<()>>;

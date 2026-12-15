@@ -46,6 +46,7 @@ pub struct WebPlatform {
     last_cursor_css: Rc<Cell<&'static str>>,
     gestures: Rc<WebGestures>,
     _cursor_restore_listeners: Vec<EventListenerHandle>,
+    reduce_motion_listener: RefCell<Option<EventListenerHandle>>,
 }
 
 /// Gesture feel for the browser, chosen so touch scrolling matches the host
@@ -144,6 +145,12 @@ struct WebPlatformCallbacks {
 }
 
 impl WebPlatform {
+    fn reduce_motion_query(&self) -> Option<web_sys::MediaQueryList> {
+        self.browser_window
+            .match_media("(prefers-reduced-motion: reduce)")
+            .ok()?
+    }
+
     pub fn new(allow_multi_threading: bool) -> Self {
         Self::new_with_backend(allow_multi_threading, WebBackendPreference::Auto)
     }
@@ -210,6 +217,7 @@ impl WebPlatform {
             last_cursor_css,
             gestures,
             _cursor_restore_listeners: cursor_restore_listeners,
+            reduce_motion_listener: RefCell::new(None),
         }
     }
 
@@ -459,6 +467,18 @@ impl Platform for WebPlatform {
         } else {
             WindowAppearance::Light
         }
+    }
+
+    fn reduce_motion(&self) -> Option<bool> {
+        Some(self.reduce_motion_query()?.matches())
+    }
+
+    fn on_reduce_motion_change(&self, mut callback: Box<dyn FnMut()>) {
+        let Some(query) = self.reduce_motion_query() else {
+            return;
+        };
+        let listener = EventListenerHandle::add(query.as_ref(), "change", move |_| callback());
+        self.reduce_motion_listener.replace(Some(listener));
     }
 
     fn open_url(&self, url: &str) {

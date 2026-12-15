@@ -25,7 +25,7 @@ use gpui::{
 };
 use gpui_platform_apple::{
     AppleDispatcher, keychain, main_thread_marker,
-    process_info::{self, ProcessInfoObserver},
+    process_info::{self, NotificationObserver},
 };
 use objc2::{MainThreadOnly, rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{
@@ -52,8 +52,9 @@ pub(crate) struct IosPlatformState {
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
-    thermal_observer: RefCell<Option<ProcessInfoObserver>>,
-    power_mode_observer: RefCell<Option<ProcessInfoObserver>>,
+    thermal_observer: RefCell<Option<NotificationObserver>>,
+    power_mode_observer: RefCell<Option<NotificationObserver>>,
+    reduce_motion_observer: RefCell<Option<NotificationObserver>>,
     display_observers: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     display_task: RefCell<Option<Task<()>>>,
     displays_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
@@ -79,6 +80,7 @@ impl IosPlatform {
             text_system,
             thermal_observer: RefCell::new(None),
             power_mode_observer: RefCell::new(None),
+            reduce_motion_observer: RefCell::new(None),
             display_observers: RefCell::new(Vec::new()),
             display_task: RefCell::new(None),
             displays_changed_callback: CallbackSlot::default(),
@@ -482,6 +484,22 @@ impl Platform for IosPlatform {
     fn on_power_mode_change(&self, callback: Box<dyn FnMut()>) {
         let observer = process_info::observe_power_mode(&self.0.foreground_executor, callback);
         self.0.power_mode_observer.replace(Some(observer));
+    }
+
+    fn reduce_motion(&self) -> Option<bool> {
+        Some(objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled())
+    }
+
+    fn on_reduce_motion_change(&self, callback: Box<dyn FnMut()>) {
+        let observer = NotificationObserver::new(
+            NSNotificationCenter::defaultCenter(),
+            // SAFETY: UIKit defines this name, and it is immutable.
+            unsafe { objc2_ui_kit::UIAccessibilityReduceMotionStatusDidChangeNotification },
+            None,
+            &self.0.foreground_executor,
+            callback,
+        );
+        self.0.reduce_motion_observer.replace(Some(observer));
     }
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {

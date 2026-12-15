@@ -535,6 +535,13 @@ impl TestAppContext {
         &self.test_platform
     }
 
+    /// Simulates a change of the reduced-motion preference of the operating
+    /// system. `None` means that the platform cannot tell.
+    pub fn simulate_system_reduce_motion(&self, reduce_motion: Option<bool>) {
+        self.test_platform
+            .simulate_system_reduce_motion(reduce_motion);
+    }
+
     /// Simulates disconnecting a display.
     pub fn simulate_display_removed(&self, display_id: DisplayId) {
         self.test_platform.simulate_display_removed(display_id);

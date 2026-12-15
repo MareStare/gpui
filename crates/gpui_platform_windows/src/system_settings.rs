@@ -5,10 +5,11 @@ use std::{
 
 use gpui_util::ResultExt;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SPI_SETWHEELSCROLLCHARS,
-    SPI_SETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES,
+    SPI_SETWHEELSCROLLCHARS, SPI_SETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_ACTION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
+use windows::core::BOOL;
 
 /// Windows settings pulled from SystemParametersInfo
 /// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow
@@ -46,6 +47,24 @@ impl WindowsSystemSettings {
     fn update_mouse_wheel_settings(&self) {
         self.mouse_wheel_settings.update();
     }
+}
+
+/// Returns whether the user turned off the animation effects of Windows, or
+/// `None` when the setting cannot be read.
+pub(crate) fn reduce_motion() -> Option<bool> {
+    let mut animations = BOOL::default();
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL through the pointer,
+    // which stays valid for the call.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut animations) as *mut BOOL as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+        )
+    }
+    .log_err()?;
+    Some(!animations.as_bool())
 }
 
 impl MouseWheelSettings {

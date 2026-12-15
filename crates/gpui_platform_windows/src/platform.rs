@@ -101,6 +101,7 @@ pub(crate) struct WindowsPlatformState {
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     graphics: RefCell<Option<GraphicsSession>>,
     low_power_mode_enabled: Cell<bool>,
+    reduce_motion: Cell<Option<bool>>,
 }
 
 #[derive(Default)]
@@ -115,6 +116,7 @@ struct PlatformCallbacks {
     system_sleep: Cell<Option<Box<dyn FnMut()>>>,
     system_wake: Cell<Option<Box<dyn FnMut()>>>,
     low_power_mode_change: Cell<Option<Box<dyn FnMut()>>>,
+    reduce_motion_change: Cell<Option<Box<dyn FnMut()>>>,
     displays_changed: Cell<Option<Box<dyn FnMut()>>>,
 }
 
@@ -132,6 +134,7 @@ impl WindowsPlatformState {
             draw_coordinator: Rc::new(DrawCoordinator::new()),
             graphics: RefCell::new(None),
             low_power_mode_enabled: Cell::new(false),
+            reduce_motion: Cell::new(crate::system_settings::reduce_motion()),
             menus: RefCell::new(Vec::new()),
         }
     }
@@ -909,6 +912,18 @@ impl Platform for WindowsPlatform {
         }
     }
 
+    fn reduce_motion(&self) -> Option<bool> {
+        self.inner.state.reduce_motion.get()
+    }
+
+    fn on_reduce_motion_change(&self, callback: Box<dyn FnMut()>) {
+        self.inner
+            .state
+            .callbacks
+            .reduce_motion_change
+            .set(Some(callback));
+    }
+
     fn on_power_mode_change(&self, callback: Box<dyn FnMut()>) {
         self.inner
             .state
@@ -1262,13 +1277,15 @@ impl WindowsPlatformInner {
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED
-            | WM_GPUI_DISPLAYS_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
+            | WM_GPUI_DISPLAYS_CHANGED
+            | WM_GPUI_SYSTEM_SETTINGS_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
             #[cfg(feature = "d3d11")]
             WM_GPUI_FORCE_UPDATE_WINDOW | WM_GPUI_GPU_DEVICE_LOST => {
                 self.handle_gpui_events(msg, wparam, lparam)
             }
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change(handle),
+            WM_SETTINGCHANGE => self.handle_setting_change(handle),
             WM_QUERYENDSESSION => Some(1),
             WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
             _ => None,
@@ -1295,6 +1312,7 @@ impl WindowsPlatformInner {
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
             WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_keyboard_layout_change(),
             WM_GPUI_DISPLAYS_CHANGED => self.handle_displays_changed(),
+            WM_GPUI_SYSTEM_SETTINGS_CHANGED => self.update_reduce_motion(),
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             _ => unreachable!(),
@@ -1312,6 +1330,39 @@ impl WindowsPlatformInner {
                 LPARAM(0),
             )
             .log_err();
+        }
+        Some(0)
+    }
+
+    fn handle_setting_change(&self, handle: HWND) -> Option<isize> {
+        // Each change reads the setting again, since not every change of the
+        // animation effects names its action in `wparam`. Like the display
+        // change, the read runs from the message loop.
+        // SAFETY: `handle` is the live platform window that receives this
+        // message.
+        unsafe {
+            PostMessageW(
+                Some(handle),
+                WM_GPUI_SYSTEM_SETTINGS_CHANGED,
+                WPARAM(self.validation_number),
+                LPARAM(0),
+            )
+            .log_err();
+        }
+        Some(0)
+    }
+
+    /// Reads the reduced-motion setting of the OS again, and runs the
+    /// callback of the app when it changed.
+    fn update_reduce_motion(&self) -> Option<isize> {
+        let Some(reduce_motion) = crate::system_settings::reduce_motion() else {
+            return Some(0);
+        };
+        if self.state.reduce_motion.replace(Some(reduce_motion)) != Some(reduce_motion) {
+            self.with_callback(
+                |callbacks| &callbacks.reduce_motion_change,
+                |callback| callback(),
+            );
         }
         Some(0)
     }
