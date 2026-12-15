@@ -1,4 +1,6 @@
-use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
+use crate::{
+    Em, FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px,
+};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
 use smallvec::SmallVec;
@@ -14,10 +16,10 @@ use std::{
     },
 };
 
-use super::LineWrapper;
+use super::{LetterGaps, LineWrapper, apply_letter_spacing};
 
 /// A laid out and styled line of text
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct LineLayout {
     /// The font size for this line
     pub font_size: Pixels,
@@ -377,6 +379,7 @@ impl LineLayout {
     fn compute_wrap_boundaries(
         &self,
         text: &str,
+        letter_gaps: &LetterGaps,
         options: ShapeOptions<'_>,
         scratch: &mut WrapScratch,
     ) -> SmallVec<[WrapBoundary; 1]> {
@@ -427,10 +430,11 @@ impl LineLayout {
                     ((run_ix, glyph_ix), glyph.index, glyph.position.x)
                 })
             })
-            .dedup_by(|(_, previous_index, ..), (_, index, ..)| previous_index == index)
+            .enumerate()
+            .dedup_by(|(_, (_, previous_index, _)), (_, (_, index, _))| previous_index == index)
             .peekable();
 
-        'glyphs: while let Some((position, index, x)) = glyphs.next() {
+        'glyphs: while let Some((_, (position, index, x))) = glyphs.next() {
             let (run_ix, glyph_ix) = position;
             let ch = text[index..].chars().next().unwrap_or_default();
             if ch == '\n' {
@@ -474,7 +478,10 @@ impl LineLayout {
                 current_segment = Some((segment, start.map_or(0, |point| point.index)..end));
             }
 
-            let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
+            // The gap of the letter spacing before the next glyph is not content.
+            let next_end = glyphs.peek().map_or(self.width, |&(ix, (_, _, x))| {
+                letter_gaps.content_end_before(ix, x)
+            });
             // The spaces at the end of a row hang past the edge, as in CSS.
             // They take no part in the width or the alignment of the row.
             let hangs = hangs_at_row_end(ch);
@@ -482,7 +489,7 @@ impl LineLayout {
             // A row that is still too wide after a break at the candidate
             // breaks again before this glyph.
             loop {
-                let width = next_x - last_boundary_x;
+                let width = next_end - last_boundary_x;
                 let overflows = !hangs && width > wrap_width && position > last_boundary_position;
                 if !overflows {
                     break;
@@ -515,7 +522,7 @@ impl LineLayout {
             }
 
             if !hangs {
-                content_end = next_x;
+                content_end = next_end;
             }
         }
 
@@ -523,19 +530,22 @@ impl LineLayout {
     }
 
     /// The x where the content of the line ends. The spaces at its end hang past it.
-    fn content_end(&self, text: &str) -> Pixels {
-        let mut content_end = self.width;
-        for glyph in self
+    fn content_end(&self, text: &str, letter_gaps: &LetterGaps) -> Pixels {
+        let glyph_count = self.runs.iter().map(|run| run.glyphs.len()).sum::<usize>();
+        let glyphs = self
             .runs
             .iter()
             .rev()
             .flat_map(|run| run.glyphs.iter().rev())
-        {
+            .zip((0..glyph_count).rev());
+        let mut content_end = self.width;
+        for (glyph, ix) in glyphs {
             let ch = text[glyph.index..].chars().next().unwrap_or_default();
             if ch != '\n' && !hangs_at_row_end(ch) {
                 break;
             }
-            content_end = glyph.position.x;
+            // The gap of the letter spacing before a hanging space is not content.
+            content_end = letter_gaps.content_end_before(ix, glyph.position.x);
         }
         content_end
     }
@@ -572,6 +582,8 @@ pub(crate) struct ShapeOptions<'a> {
     /// The only points that the lines wrap at, in place of the Unicode line break
     /// opportunities.
     pub break_points: Option<&'a [BreakPoint]>,
+    /// The extra space between adjacent characters.
+    pub letter_spacing: Em,
 }
 
 /// A line of text that has been wrapped to fit a given width
@@ -960,15 +972,24 @@ impl LineLayoutCache {
         } else {
             drop(state);
             let text = SharedString::from(text);
-            let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
+            let unspaced_layout =
+                self.layout_line::<&SharedString>(&text, font_size, runs, Em::ZERO, None);
+            let (unwrapped_layout, letter_gaps) = if options.letter_spacing == Em::ZERO {
+                (unspaced_layout, LetterGaps::NONE)
+            } else {
+                let mut layout = LineLayout::clone(&unspaced_layout);
+                let letter_gaps = apply_letter_spacing(&mut layout, &text, options.letter_spacing);
+                (Arc::new(layout), letter_gaps)
+            };
             let wrap_boundaries = unwrapped_layout.compute_wrap_boundaries(
                 text.as_ref(),
+                &letter_gaps,
                 options,
                 &mut self.wrap_scratch.borrow_mut(),
             );
             let layout = Arc::new(WrappedLineLayout {
                 content_end: match options.wrap_width {
-                    Some(_) => unwrapped_layout.content_end(text.as_ref()),
+                    Some(_) => unwrapped_layout.content_end(text.as_ref(), &letter_gaps),
                     None => unwrapped_layout.width,
                 },
                 unwrapped_layout,
@@ -979,6 +1000,7 @@ impl LineLayoutCache {
                 text,
                 font_size,
                 runs: SmallVec::from(runs),
+                letter_spacing: options.letter_spacing,
                 wrap_width: options.wrap_width,
                 max_lines: options.max_lines,
                 force_width: None,
@@ -1001,6 +1023,7 @@ impl LineLayoutCache {
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
+        letter_spacing: Em,
         force_width: Option<Pixels>,
     ) -> Arc<LineLayout>
     where
@@ -1012,7 +1035,10 @@ impl LineLayoutCache {
             text: text.as_ref(),
             font_size,
             runs,
-            options: ShapeOptions::default(),
+            options: ShapeOptions {
+                letter_spacing,
+                ..ShapeOptions::default()
+            },
             force_width,
         } as &dyn AsCacheKeyRef;
 
@@ -1040,11 +1066,13 @@ impl LineLayoutCache {
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
             }
+            apply_letter_spacing(&mut layout, &text, letter_spacing);
 
             let key = Arc::new(CacheKey {
                 text,
                 font_size,
                 runs: SmallVec::from(runs),
+                letter_spacing,
                 wrap_width: None,
                 max_lines: None,
                 force_width,
@@ -1122,6 +1150,7 @@ struct CacheKey {
     text: SharedString,
     font_size: Pixels,
     runs: SmallVec<[FontRun; 1]>,
+    letter_spacing: Em,
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
@@ -1161,6 +1190,7 @@ impl AsCacheKeyRef for CacheKey {
                 wrap_width: self.wrap_width,
                 max_lines: self.max_lines,
                 break_points: self.break_points.as_deref(),
+                letter_spacing: self.letter_spacing,
             },
             force_width: self.force_width,
         }
@@ -1195,7 +1225,7 @@ impl AsCacheKeyRef for CacheKeyRef<'_> {
 mod tests {
     use super::*;
     use crate::{
-        GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, WrappedLine, font,
+        GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, WrappedLine, em, font,
     };
 
     /// The options that wrap at `wrap_width`.
@@ -1282,6 +1312,101 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    fn mono_run(len: usize) -> TextRun {
+        TextRun {
+            len,
+            font: font(".ZedMono"),
+            ..Default::default()
+        }
+    }
+
+    /// The lines of `text` in glyphs of 6 px, at a spacing of `letter_spacing` em of 10 px.
+    fn shape_spaced(
+        text: &'static str,
+        letter_spacing: f32,
+        wrap_width: f32,
+    ) -> SmallVec<[WrappedLine; 1]> {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        text_system
+            .shape_text_with_options(
+                SharedString::from(text),
+                px(10.),
+                &[mono_run(text.len())],
+                ShapeOptions {
+                    letter_spacing: em(letter_spacing),
+                    ..wrap_at(px(wrap_width))
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn letter_spacing_wraps_a_line_that_fits_without_it() {
+        // Four glyphs of 6 px fit a row of 24 px. A spacing of 0.1 em is 1 px.
+        assert!(
+            shape_spaced("abcd", 0., 24.)[0]
+                .layout
+                .wrap_boundaries()
+                .is_empty()
+        );
+        let lines = shape_spaced("abcd", 0.1, 24.);
+        assert_eq!(lines[0].layout.wrap_boundaries().len(), 1);
+        assert_eq!(lines[0].layout.unwrapped_layout.width, px(27.));
+    }
+
+    #[test]
+    fn a_spaced_row_ends_after_its_last_glyph() {
+        let wraps = |text, letter_spacing, wrap_width| {
+            shape_spaced(text, letter_spacing, wrap_width)[0]
+                .layout
+                .wrap_boundaries()
+                .iter()
+                .map(|boundary| (boundary.glyph_ix, boundary.content_end))
+                .collect::<Vec<_>>()
+        };
+        // `abc` with its two gaps takes 20 px. The gap before `d` is not part of the row.
+        assert_eq!(wraps("abcd", 0.1, 20.), [(3, px(20.))]);
+        // `abc` with its two gaps of -1 px takes 16 px.
+        assert_eq!(wraps("abcd", -0.1, 15.5), [(2, px(11.))]);
+        // `ab` ends at 13 px. The gap after it and the hanging space are not content.
+        assert_eq!(wraps("ab cd", 0.1, 15.), [(3, px(13.))]);
+        // The last row `cd ` ends at 34 px, before the gap and the hanging space.
+        let lines = shape_spaced("ab cd ", 0.1, 15.);
+        assert_eq!(lines[0].layout.content_end, px(34.));
+    }
+
+    #[test]
+    fn each_letter_spacing_of_a_text_has_its_own_layout() {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let shape = |letter_spacing| {
+            text_system.shape_spaced_line(
+                SharedString::from("abc"),
+                px(10.),
+                &[mono_run(3)],
+                em(letter_spacing),
+                None,
+            )
+        };
+        let plain = shape(0.);
+        assert_eq!(shape(0.2).width, px(22.));
+        assert_eq!(shape(0.).width, plain.width);
+        assert_eq!(shape(-0.1).width, px(16.));
+        // A line with no spacing shares the layout of an unspaced line.
+        text_system.shape_line(SharedString::from("abc"), px(10.), &[mono_run(3)], None);
+        assert_eq!(
+            text_system
+                .line_layout_cache
+                .state
+                .borrow()
+                .current_frame
+                .lines
+                .len(),
+            3
+        );
     }
 
     fn points(rank: u8, indices: &[usize]) -> impl Iterator<Item = BreakPoint> + '_ {
@@ -1413,7 +1538,12 @@ mod tests {
         layout.len = "你好".len();
         assert_eq!(
             layout
-                .compute_wrap_boundaries("你好", wrap_at(px(15.)), &mut WrapScratch::default())
+                .compute_wrap_boundaries(
+                    "你好",
+                    &LetterGaps::NONE,
+                    wrap_at(px(15.)),
+                    &mut WrapScratch::default()
+                )
                 .as_slice(),
             &[WrapBoundary {
                 run_ix: 0,
@@ -1427,7 +1557,12 @@ mod tests {
         layout.len = 1;
         assert!(
             layout
-                .compute_wrap_boundaries("a", wrap_at(px(10.)), &mut WrapScratch::default())
+                .compute_wrap_boundaries(
+                    "a",
+                    &LetterGaps::NONE,
+                    wrap_at(px(10.)),
+                    &mut WrapScratch::default()
+                )
                 .is_empty()
         );
     }
@@ -1454,7 +1589,12 @@ mod tests {
             layout.width = px(indices.len() as f32 * 10.);
             layout.len = text.len();
             assert_eq!(
-                layout.compute_wrap_boundaries(text, wrap_at(px(40.)), &mut WrapScratch::default()),
+                layout.compute_wrap_boundaries(
+                    text,
+                    &LetterGaps::NONE,
+                    wrap_at(px(40.)),
+                    &mut WrapScratch::default()
+                ),
                 expected_boundaries
                     .into_iter()
                     .map(|(glyph_ix, content_end)| WrapBoundary {
@@ -1481,7 +1621,12 @@ mod tests {
         layout.len = text.len();
         assert_eq!(
             layout
-                .compute_wrap_boundaries(text, wrap_at(px(60.)), &mut WrapScratch::default())
+                .compute_wrap_boundaries(
+                    text,
+                    &LetterGaps::NONE,
+                    wrap_at(px(60.)),
+                    &mut WrapScratch::default()
+                )
                 .as_slice(),
             &[WrapBoundary {
                 run_ix: 0,
@@ -1644,7 +1789,12 @@ mod tests {
         let mut starts = vec![0];
         starts.extend(
             layout
-                .compute_wrap_boundaries(text, wrap_at(wrap_width), &mut WrapScratch::default())
+                .compute_wrap_boundaries(
+                    text,
+                    &LetterGaps::NONE,
+                    wrap_at(wrap_width),
+                    &mut WrapScratch::default(),
+                )
                 .iter()
                 .map(|boundary| glyphs[boundary.glyph_ix].index),
         );
@@ -1685,6 +1835,7 @@ mod tests {
                     let mut scratch = WrapScratch::default();
                     layout.compute_wrap_boundaries(
                         text,
+                        &LetterGaps::NONE,
                         ShapeOptions {
                             max_lines,
                             ..wrap_at(wrap_width)
@@ -1723,7 +1874,7 @@ mod tests {
                 let last_row = rows(text, wrap_width).pop().unwrap_or_default();
                 let width = layout_with_advances(last_row.trim_end_matches(hangs_at_row_end)).width;
                 assert_eq!(
-                    layout.content_end(text) - row_start,
+                    layout.content_end(text, &LetterGaps::NONE) - row_start,
                     width,
                     "{text:?} wrapped at {wrap_width:?} in the last row {last_row:?}"
                 );
@@ -1739,7 +1890,11 @@ mod tests {
             ("aa\u{a0}", 24.),
         ] {
             let layout = layout_with_advances(text);
-            assert_eq!(layout.content_end(text), px(content_end), "{text:?}");
+            assert_eq!(
+                layout.content_end(text, &LetterGaps::NONE),
+                px(content_end),
+                "{text:?}"
+            );
         }
     }
 }

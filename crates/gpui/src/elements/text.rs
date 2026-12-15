@@ -742,10 +742,12 @@ impl TextMeasure {
             return size;
         }
 
+        let letter_spacing = text_style.letter_spacing;
         let (shown, runs) = if let Some(truncate_width) = truncate_width {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+            line_wrapper.set_letter_spacing(letter_spacing);
             if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
             {
@@ -760,6 +762,7 @@ impl TextMeasure {
                             ShapeOptions {
                                 wrap_width: Some(wrap_width),
                                 break_points: break_points.as_deref(),
+                                letter_spacing,
                                 ..ShapeOptions::default()
                             },
                         )
@@ -785,7 +788,15 @@ impl TextMeasure {
                 }
             } else if let Some(unclipped) = window
                 .text_system()
-                .shape_text(text.clone(), font_size, &runs, None, None)
+                .shape_text_with_options(
+                    text.clone(),
+                    font_size,
+                    &runs,
+                    ShapeOptions {
+                        letter_spacing,
+                        ..ShapeOptions::default()
+                    },
+                )
                 .log_err()
                 && unclipped
                     .iter()
@@ -831,6 +842,7 @@ impl TextMeasure {
                     wrap_width,
                     max_lines: text_style.line_clamp,
                     break_points,
+                    letter_spacing,
                 },
             )
             .log_err()
@@ -1575,6 +1587,32 @@ mod tests {
         let _ = div().child("String".to_string());
         let _ = div().child(Cow::Borrowed("Cow"));
         let _ = div().child(SharedString::from("SharedString"));
+    }
+
+    #[gpui::test]
+    fn letter_spacing_resolves_at_the_font_size_of_the_text(cx: &mut crate::TestAppContext) {
+        use crate::{
+            Context, InteractiveElement as _, ParentElement as _, Render, Styled as _, div, em, px,
+        };
+
+        struct Label;
+        impl Render for Label {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().flex().child(
+                    div()
+                        .debug_selector(|| "LABEL".into())
+                        .text_size(px(20.))
+                        .letter_spacing(em(0.1))
+                        .child("ab"),
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Label);
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("LABEL").expect("the label has bounds");
+        // Two glyphs of 12 px and one gap of 2 px.
+        assert_eq!(bounds.size.width, px(26.));
     }
 
     #[test]

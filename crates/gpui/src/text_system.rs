@@ -1,5 +1,8 @@
 mod font_fallbacks;
 mod font_features;
+mod letter_spacing;
+#[cfg(any(test, feature = "test-support"))]
+pub mod letter_spacing_conformance;
 mod line;
 mod line_layout;
 mod line_wrapper;
@@ -8,6 +11,7 @@ pub mod variable_font_conformance;
 
 pub use font_fallbacks::*;
 pub use font_features::*;
+use letter_spacing::{LetterGaps, apply_letter_spacing};
 pub use line::*;
 pub use line_layout::*;
 pub use line_wrapper::*;
@@ -15,7 +19,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Bounds, DevicePixels, Hsla, Pixels, PlatformTextSystem, Point, Result, SharedString, Size,
+    Bounds, DevicePixels, Em, Hsla, Pixels, PlatformTextSystem, Point, Result, SharedString, Size,
     StrikethroughStyle, TextRenderingMode, UnderlineStyle, px,
 };
 use anyhow::Context as _;
@@ -235,7 +239,7 @@ impl Drop for MissingGlyphReceiver {
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
     platform_text_system: Arc<dyn PlatformTextSystem>,
-    font_ids_by_font: RwLock<FxHashMap<Font, CachedFont>>,
+    font_ids: RwLock<FontIds>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
@@ -243,6 +247,26 @@ pub struct TextSystem {
     font_generation: Arc<AtomicUsize>,
     missing_glyph_reporter: Arc<MissingGlyphReporter>,
     missing_glyph_receiver: Mutex<Option<MissingGlyphReceiver>>,
+}
+
+/// The font ids of the requested fonts. One lock covers both maps, so that a
+/// clear empties both of them at once.
+#[derive(Default)]
+struct FontIds {
+    by_font: FxHashMap<Font, CachedFont>,
+    /// The ids of the fonts of spaced text, by the requested font.
+    spaced_by_font: FxHashMap<Font, FontId>,
+}
+
+impl FontIds {
+    fn clear(&mut self) {
+        let Self {
+            by_font,
+            spaced_by_font,
+        } = self;
+        by_font.clear();
+        spaced_by_font.clear();
+    }
 }
 
 #[derive(Clone)]
@@ -261,7 +285,7 @@ impl TextSystem {
             platform_text_system,
             font_metrics: RwLock::default(),
             raster_bounds: RwLock::default(),
-            font_ids_by_font: RwLock::default(),
+            font_ids: RwLock::default(),
             wrapper_pool: Mutex::default(),
             fallback_font_stack: smallvec![
                 // TODO: Remove this when Linux have implemented setting fallbacks.
@@ -305,7 +329,7 @@ impl TextSystem {
     /// Layouts already in progress may complete against the previous font set.
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.platform_text_system.add_fonts(fonts)?;
-        self.font_ids_by_font.write().clear();
+        self.font_ids.write().clear();
         self.missing_glyph_reporter.reset();
         self.font_generation.fetch_add(1, Ordering::Release);
         Ok(())
@@ -338,8 +362,9 @@ impl TextSystem {
 
     /// Get the Font for the Font Id.
     pub fn get_font_for_id(&self, id: FontId) -> Option<Font> {
-        let lock = self.font_ids_by_font.read();
-        lock.iter()
+        let lock = self.font_ids.read();
+        lock.by_font
+            .iter()
             .filter_map(|(font, result)| match result {
                 CachedFont::Direct(font_id) if *font_id == id => Some(font.clone()),
                 _ => None,
@@ -354,25 +379,34 @@ impl TextSystem {
     ///
     /// Panics if the font and none of the fallbacks can be resolved.
     pub fn resolve_font(&self, font: &Font) -> FontId {
-        // The platform text systems match a whole weight, so that near weights draw the same
-        // face on each platform, and the cache holds one entry for each whole weight.
-        let weight = FontWeight(f32::from(font.weight.whole()));
-        let whole;
-        let font = if weight == font.weight {
-            font
-        } else {
-            whole = Font {
-                weight,
-                ..font.clone()
-            };
-            &whole
-        };
+        let font = &*with_whole_weight(font);
         if let Some(CachedFont::Direct(font_id) | CachedFont::Fallback(font_id)) =
-            self.font_ids_by_font.read().get(font)
+            self.font_ids.read().by_font.get(font)
         {
             return *font_id;
         }
         self.resolve_font_uncached(font)
+    }
+
+    /// Resolves the font of a run of spaced text. Spaced text takes the font
+    /// with no ligatures, as one glyph of a ligature cannot take a gap inside
+    /// it. A font that the font falls back to keeps its own features.
+    fn resolve_spaced_font(&self, font: &Font) -> FontId {
+        let font = &*with_whole_weight(font);
+        if let Some(font_id) = self.font_ids.read().spaced_by_font.get(font) {
+            return *font_id;
+        }
+        let mut font_ids = self.font_ids.upgradable_read();
+        if let Some(font_id) = font_ids.spaced_by_font.get(font) {
+            return *font_id;
+        }
+        let spaced_font = Font {
+            features: font.features.without_ligatures(),
+            ..font.clone()
+        };
+        let font_id = self.resolve_font_locked(&mut font_ids, &spaced_font);
+        font_ids.with_upgraded(|font_ids| font_ids.spaced_by_font.insert(font.clone(), font_id));
+        font_id
     }
 
     /// Prewarm any system font caches needed to shape text.
@@ -591,20 +625,27 @@ impl TextSystem {
     }
 
     fn resolve_font_uncached(&self, font: &Font) -> FontId {
+        self.resolve_font_locked(&mut self.font_ids.upgradable_read(), font)
+    }
+
+    /// Resolves the font in the lock scope of the caller. One lock scope covers
+    /// the lookups and the inserts. When fonts are added at the same time, the
+    /// cache clear removes all of the inserts or none of them.
+    fn resolve_font_locked(
+        &self,
+        font_ids: &mut RwLockUpgradableReadGuard<'_, FontIds>,
+        font: &Font,
+    ) -> FontId {
         let mut font_error = None;
-        // One lock scope covers the lookups and the inserts. When fonts are
-        // added at the same time, the cache clear removes all of the inserts
-        // or none of them.
         let font_id = {
-            let mut font_ids = self.font_ids_by_font.upgradable_read();
             if let Some(CachedFont::Direct(font_id) | CachedFont::Fallback(font_id)) =
-                font_ids.get(font)
+                font_ids.by_font.get(font)
             {
                 return *font_id;
             }
 
             let mut lookup_font = |candidate: &Font| {
-                let cached = if let Some(cached) = font_ids.get(candidate) {
+                let cached = if let Some(cached) = font_ids.by_font.get(candidate) {
                     cached.clone()
                 } else {
                     let cached = match self.platform_text_system.font_id(candidate) {
@@ -612,7 +653,7 @@ impl TextSystem {
                         Err(error) => CachedFont::Missing(Arc::new(error)),
                     };
                     font_ids.with_upgraded(|font_ids| {
-                        font_ids.insert(candidate.clone(), cached.clone());
+                        font_ids.by_font.insert(candidate.clone(), cached.clone());
                     });
                     cached
                 };
@@ -634,7 +675,9 @@ impl TextSystem {
                 let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
                 if let Some(font_id) = font_id {
                     font_ids.with_upgraded(|font_ids| {
-                        font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
+                        font_ids
+                            .by_font
+                            .insert(font.clone(), CachedFont::Fallback(font_id));
                     });
                 }
                 font_id
@@ -652,6 +695,21 @@ impl TextSystem {
                     .map(|fallback| &fallback.family)
                     .join(", ")
             );
+        })
+    }
+}
+
+/// The font at the nearest whole weight. The platform text systems match a whole weight, so
+/// that near weights draw the same face on each platform, and the caches of font ids hold one
+/// entry for each whole weight.
+fn with_whole_weight(font: &Font) -> Cow<'_, Font> {
+    let weight = FontWeight(f32::from(font.weight.whole()));
+    if weight == font.weight {
+        Cow::Borrowed(font)
+    } else {
+        Cow::Owned(Font {
+            weight,
+            ..font.clone()
         })
     }
 }
@@ -695,17 +753,7 @@ impl WindowTextSystem {
 
     /// See [`TextSystem::resolve_font`].
     pub fn resolve_font(&self, font: &Font) -> FontId {
-        let weight = FontWeight(f32::from(font.weight.whole()));
-        let whole;
-        let font = if weight == font.weight {
-            font
-        } else {
-            whole = Font {
-                weight,
-                ..font.clone()
-            };
-            &whole
-        };
+        let font = &*with_whole_weight(font);
         let generation = self.font_generation();
         {
             let mut cache = self.font_cache.borrow_mut();
@@ -724,6 +772,15 @@ impl WindowTextSystem {
             cache.font_ids_by_font.insert(font.clone(), font_id);
         }
         font_id
+    }
+
+    /// Resolves the font of a run with the given letter spacing.
+    fn resolve_font_for_spacing(&self, font: &Font, letter_spacing: Em) -> FontId {
+        if letter_spacing == Em::ZERO {
+            self.resolve_font(font)
+        } else {
+            self.text_system.resolve_spaced_font(font)
+        }
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
@@ -817,6 +874,19 @@ impl WindowTextSystem {
         runs: &[TextRun],
         force_width: Option<Pixels>,
     ) -> ShapedLine {
+        self.shape_spaced_line(text, font_size, runs, Em::ZERO, force_width)
+    }
+
+    /// Shapes the line as [`Self::shape_line`] does, with `letter_spacing` of extra
+    /// space between adjacent characters.
+    pub fn shape_spaced_line(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        letter_spacing: Em,
+        force_width: Option<Pixels>,
+    ) -> ShapedLine {
         debug_assert!(
             text.find('\n').is_none(),
             "text argument should not contain newlines"
@@ -842,7 +912,7 @@ impl WindowTextSystem {
             });
         }
 
-        let layout = self.layout_line(&text, font_size, runs, force_width);
+        let layout = self.layout_spaced_line(&text, font_size, runs, letter_spacing, force_width);
 
         ShapedLine {
             layout,
@@ -865,7 +935,7 @@ impl WindowTextSystem {
         let options = ShapeOptions {
             wrap_width,
             max_lines: line_clamp,
-            break_points: None,
+            ..ShapeOptions::default()
         };
         self.shape_text_with_options(text, font_size, runs, options)
     }
@@ -929,7 +999,7 @@ impl WindowTextSystem {
                     true
                 };
 
-                let font_id = self.resolve_font(&run.font);
+                let font_id = self.resolve_font_for_spacing(&run.font, options.letter_spacing);
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
                     && !decoration_changed
@@ -1020,15 +1090,34 @@ impl WindowTextSystem {
         Text: AsRef<str>,
         SharedString: From<Text>,
     {
-        let font_runs = self.font_runs(runs);
-        let layout = self
-            .line_layout_cache
-            .layout_line(text, font_size, &font_runs, force_width);
+        self.layout_spaced_line(text, font_size, runs, Em::ZERO, force_width)
+    }
+
+    fn layout_spaced_line<Text>(
+        &self,
+        text: Text,
+        font_size: Pixels,
+        runs: &[TextRun],
+        letter_spacing: Em,
+        force_width: Option<Pixels>,
+    ) -> Arc<LineLayout>
+    where
+        Text: AsRef<str>,
+        SharedString: From<Text>,
+    {
+        let font_runs = self.font_runs(runs, letter_spacing);
+        let layout = self.line_layout_cache.layout_line(
+            text,
+            font_size,
+            &font_runs,
+            letter_spacing,
+            force_width,
+        );
         self.font_runs_buffer.set(font_runs);
         layout
     }
 
-    fn font_runs(&self, runs: &[TextRun]) -> Vec<FontRun> {
+    fn font_runs(&self, runs: &[TextRun], letter_spacing: Em) -> Vec<FontRun> {
         let mut last_run = None::<&TextRun>;
         let mut font_runs = self.font_runs_buffer.take();
         font_runs.clear();
@@ -1047,7 +1136,7 @@ impl WindowTextSystem {
                 true
             };
 
-            let font_id = self.resolve_font(&run.font);
+            let font_id = self.resolve_font_for_spacing(&run.font, letter_spacing);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
                 && !decoration_changed
@@ -1076,6 +1165,7 @@ impl WindowTextSystem {
                     len: buffer.len(),
                     font_id,
                 }],
+                Em::ZERO,
                 None,
             )
             .width
@@ -1484,7 +1574,7 @@ pub(crate) mod font_resolution_tests {
         let requested = font("Missing Font").bold().italic();
         let missing = CachedFont::Missing(Arc::new(anyhow::anyhow!("missing font")));
         {
-            let mut font_ids = text_system.font_ids_by_font.write();
+            let font_ids = &mut text_system.font_ids.get_mut().by_font;
             font_ids.insert(requested.clone(), missing.clone());
             for fallback in &text_system.fallback_font_stack {
                 font_ids.insert(fallback.clone(), missing.clone());
@@ -1499,9 +1589,9 @@ pub(crate) mod font_resolution_tests {
             weight: FontWeight(700.4),
             ..requested.clone()
         };
-        let entries = text_system.font_ids_by_font.read().len();
+        let entries = text_system.font_ids.read().by_font.len();
         assert_eq!(text_system.resolve_font(&fractional), FontId(42));
-        assert_eq!(text_system.font_ids_by_font.read().len(), entries);
+        assert_eq!(text_system.font_ids.read().by_font.len(), entries);
         assert_eq!(text_system.get_font_for_id(FontId(42)), Some(font("Arial")));
 
         let zero = |weight| Font {
@@ -1509,8 +1599,9 @@ pub(crate) mod font_resolution_tests {
             ..font("Zero")
         };
         text_system
-            .font_ids_by_font
+            .font_ids
             .write()
+            .by_font
             .insert(zero(0.0), CachedFont::Direct(FontId(7)));
         assert_eq!(text_system.resolve_font(&zero(-0.0)), FontId(7));
         assert_eq!(text_system.resolve_font(&zero(f32::NAN)), FontId(7));
@@ -1609,7 +1700,7 @@ pub(crate) mod font_resolution_tests {
         let target_font = font("Test Mono");
 
         assert_eq!(window_text_system.resolve_font(&target_font), FontId(3));
-        text_system.font_ids_by_font.write().clear();
+        text_system.font_ids.write().clear();
         assert_eq!(window_text_system.resolve_font(&target_font), FontId(3));
         assert_eq!(platform.font_id_calls.load(Ordering::SeqCst), 1);
 
