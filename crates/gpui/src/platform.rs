@@ -642,6 +642,17 @@ pub trait Platform: 'static {
         Task::ready(Ok(self.read_from_clipboard()))
     }
 
+    /// Writes to the clipboard, resolving once its contents are there or a
+    /// newer copy replaced them. A drop of the task leaves the write running.
+    ///
+    /// Most platforms write synchronously and return a ready task. Platforms
+    /// that copy all data of the item override this method to copy it on a
+    /// background thread.
+    fn write_to_clipboard_async(&self, item: ClipboardItem) -> Task<Result<()>> {
+        self.write_to_clipboard(item);
+        Task::ready(Ok(()))
+    }
+
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]

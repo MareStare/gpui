@@ -66,6 +66,7 @@ pub struct WindowsPlatform {
     icon: HICON,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
+    clipboard: Clipboard,
     text_system: Arc<dyn PlatformTextSystem>,
     drop_target_helper: Option<IDropTargetHelper>,
     handle: HWND,
@@ -282,6 +283,7 @@ impl WindowsPlatform {
             icon,
             background_executor,
             foreground_executor,
+            clipboard: Clipboard::default(),
             text_system,
             suspend_resume_notification: RefCell::new(None),
             power_saving_notification: RefCell::new(None),
@@ -1055,11 +1057,30 @@ impl Platform for WindowsPlatform {
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        write_to_clipboard(item);
+        self.clipboard
+            .write(&item)
+            .context("Failed to write to clipboard")
+            .log_err();
+    }
+
+    fn write_to_clipboard_async(&self, item: ClipboardItem) -> Task<Result<()>> {
+        // The write takes its place in the order of the writes on the thread
+        // of the call, so that a later call writes over it.
+        let write = self.clipboard.start_write();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        // A drop of the returned task leaves the write running.
+        self.background_executor
+            .spawn(async move { _ = sender.send(write.finish(&item)) })
+            .detach();
+        self.background_executor.spawn(async move {
+            receiver
+                .await
+                .context("The clipboard write did not finish")?
+        })
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        read_from_clipboard()
+        self.clipboard.read()
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -1913,13 +1934,14 @@ unsafe fn username_and_password(credential: &CREDENTIALW) -> Result<(String, Vec
 mod tests {
     use std::ffi::{OsStr, OsString};
 
-    use crate::clipboard::read_raw_clipboard_text;
-    use crate::{read_from_clipboard, write_to_clipboard};
-    use gpui::ClipboardItem;
+    use crate::Clipboard;
+    use crate::clipboard::{read_dib_header_size, read_raw_clipboard_text};
+    use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
     use windows::Win32::Security::Credentials::{
         CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
         CredWriteW,
     };
+    use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5};
     use windows::core::{PCWSTR, PWSTR};
 
     use super::{encode_restart_arguments, username_and_password};
@@ -2047,23 +2069,24 @@ mod tests {
 
     #[test]
     fn test_clipboard() {
+        let clipboard = Clipboard::default();
         let item = ClipboardItem::new_string("你好，我是张小白".to_string());
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
+        clipboard.write(&item).unwrap();
+        assert_eq!(clipboard.read(), Some(item));
 
         let item = ClipboardItem::new_string("12345".to_string());
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
+        clipboard.write(&item).unwrap();
+        assert_eq!(clipboard.read(), Some(item));
 
         let item = ClipboardItem::new_string_with_json_metadata("abcdef".to_string(), vec![3, 4]);
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
+        clipboard.write(&item).unwrap();
+        assert_eq!(clipboard.read(), Some(item));
 
         let item =
             ClipboardItem::new_string_with_json_metadata("before\0after".to_string(), vec![12]);
-        write_to_clipboard(item);
+        clipboard.write(&item).unwrap();
         assert_eq!(
-            read_from_clipboard(),
+            clipboard.read(),
             Some(ClipboardItem::new_string_with_json_metadata(
                 "before after".to_string(),
                 vec![12],
@@ -2071,20 +2094,81 @@ mod tests {
         );
 
         let item = ClipboardItem::new_string_with_json_metadata("a\nb\nc".to_string(), vec![5]);
-        write_to_clipboard(item.clone());
+        clipboard.write(&item).unwrap();
         assert_eq!(read_raw_clipboard_text().as_deref(), Some("a\r\nb\r\nc"));
-        assert_eq!(read_from_clipboard(), Some(item));
+        assert_eq!(clipboard.read(), Some(item));
 
         let item =
             ClipboardItem::new_string_with_json_metadata("a\r\nb\nc\rd".to_string(), vec![6]);
-        write_to_clipboard(item);
+        clipboard.write(&item).unwrap();
         assert_eq!(read_raw_clipboard_text().as_deref(), Some("a\r\nb\r\nc\rd"));
         assert_eq!(
-            read_from_clipboard(),
+            clipboard.read(),
             Some(ClipboardItem::new_string_with_json_metadata(
                 "a\nb\nc\rd".to_string(),
                 vec![6],
             )),
         );
+
+        let png = Image::from_bytes(ImageFormat::Png, b"\x89PNG\r\n\x1a\n".to_vec());
+        // One pixel under a `BITMAPV5HEADER`.
+        let mut bmp = vec![0; 14 + 124 + 4];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[10] = 14 + 124; // bfOffBits
+        bmp[14] = 124; // bV5Size
+        bmp[14 + 4] = 1; // bV5Width
+        bmp[14 + 8] = 1; // bV5Height
+        bmp[14 + 12] = 1; // bV5Planes
+        bmp[14 + 14] = 32; // bV5BitCount
+        bmp[14 + 56..14 + 60].copy_from_slice(b"BGRs"); // bV5CSType: LCS_sRGB
+        let bmp = Image::from_bytes(ImageFormat::Bmp, bmp);
+        clipboard
+            .write(&ClipboardItem {
+                entries: vec![
+                    ClipboardEntry::Image(png.clone()),
+                    ClipboardEntry::Image(bmp),
+                ],
+            })
+            .unwrap();
+        assert_eq!(read_dib_header_size(CF_DIBV5.0 as u32), Some(124));
+        assert_eq!(read_dib_header_size(CF_DIB.0 as u32), Some(40));
+        let read = clipboard.read().unwrap();
+        let [ClipboardEntry::Image(image)] = read.entries() else {
+            panic!("{read:?}");
+        };
+        assert_eq!(image.format, ImageFormat::Png);
+        assert!(image.bytes().starts_with(png.bytes()));
+
+        // A write that starts first and finishes last puts nothing.
+        let older = ClipboardItem::new_string("older".to_string());
+        let newer = ClipboardItem::new_string("newer".to_string());
+        let older_write = clipboard.start_write();
+        clipboard.write(&newer).unwrap();
+        older_write.finish(&older).unwrap();
+        assert_eq!(clipboard.read(), Some(newer.clone()));
+
+        // A write puts nothing over a newer write of another app.
+        let other_app = Clipboard::default();
+        let older_write = clipboard.start_write();
+        other_app.write(&newer).unwrap();
+        older_write.finish(&older).unwrap();
+        assert_eq!(clipboard.read(), Some(newer));
+
+        // A write that started after the write of another app puts its item.
+        let newest = ClipboardItem::new_string("newest".to_string());
+        clipboard.write(&newest).unwrap();
+        assert_eq!(clipboard.read(), Some(newest));
+
+        // Writes from many threads reach the clipboard one at a time, so
+        // none fails to open it.
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let clipboard = &clipboard;
+                scope.spawn(move || {
+                    let item = ClipboardItem::new_string(i.to_string());
+                    clipboard.write(&item).unwrap();
+                });
+            }
+        });
     }
 }

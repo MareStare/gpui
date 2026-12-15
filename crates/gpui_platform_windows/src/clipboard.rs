@@ -1,18 +1,21 @@
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
+use gpui_util::ResultExt;
 use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
+use parking_lot::Mutex;
 use windows::Win32::{
     Foundation::{HANDLE, HGLOBAL},
     System::{
         DataExchange::{
             CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
-            GetClipboardData, GetClipboardFormatNameW, OpenClipboard, RegisterClipboardFormatW,
-            SetClipboardData,
+            GetClipboardData, GetClipboardFormatNameW, GetClipboardSequenceNumber, OpenClipboard,
+            RegisterClipboardFormatW, SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
+        Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT},
     },
     UI::Shell::{DragQueryFileW, HDROP},
 };
@@ -23,6 +26,11 @@ use gpui::{
 };
 
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFFFFFF;
+
+/// The size of the `BITMAPFILEHEADER` of a BMP file. A DIB is a BMP file without it.
+const BMP_FILE_HEADER_SIZE: usize = 14;
+/// The size of a `BITMAPV5HEADER`.
+const BITMAP_V5_HEADER_SIZE: u32 = 124;
 
 static CLIPBOARD_HASH_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal text hash")));
@@ -67,30 +75,142 @@ fn get_clipboard_data(format: u32) -> Option<LockedGlobal> {
     LockedGlobal::lock(global)
 }
 
-pub(crate) fn write_to_clipboard(item: ClipboardItem) {
-    let Some(_clip) = ClipboardGuard::open() else {
-        return;
-    };
+/// The clipboard of the process. Windows lets one thread at a time open the
+/// clipboard, so each access of the process goes through this one lock.
+///
+/// The writes reach the clipboard in the order of their calls. A write
+/// copies its data with no lock, and holds the lock only to put the data
+/// on the clipboard. A write that finds a newer write there puts nothing,
+/// also when the newer write comes from another app.
+#[derive(Clone, Default)]
+pub(crate) struct Clipboard(Arc<ClipboardState>);
 
-    let result: Result<()> = (|| {
-        unsafe { EmptyClipboard()? };
-        for entry in item.entries() {
-            match entry {
-                ClipboardEntry::String(string) => write_string(string)?,
-                ClipboardEntry::Image(image) => write_image(image)?,
-                ClipboardEntry::ExternalPaths(_) => {}
-            }
+#[derive(Default)]
+struct ClipboardState {
+    /// The count of the writes that started.
+    writes: AtomicU64,
+    /// The newest write on the clipboard. Its lock guards each access to
+    /// the clipboard.
+    newest: Mutex<NewestWrite>,
+}
+
+#[derive(Default)]
+struct NewestWrite {
+    number: u64,
+    /// The sequence number of the clipboard after the write.
+    sequence: u32,
+}
+
+impl Clipboard {
+    pub(crate) fn write(&self, item: &ClipboardItem) -> Result<()> {
+        self.start_write().finish(item)
+    }
+
+    pub(crate) fn read(&self) -> Option<ClipboardItem> {
+        let _lock = self.0.newest.lock();
+        read_from_clipboard()
+    }
+
+    /// Starts a write: gives it its place in the order of the writes.
+    pub(crate) fn start_write(&self) -> PendingWrite {
+        PendingWrite {
+            clipboard: self.clone(),
+            number: self.0.writes.fetch_add(1, Ordering::Relaxed) + 1,
+            // SAFETY: the call has no preconditions.
+            sequence: unsafe { GetClipboardSequenceNumber() },
         }
-        Ok(())
-    })();
-
-    if let Err(e) = result {
-        log::error!("Failed to write to clipboard: {e}");
     }
 }
 
-pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
-    let _clip = ClipboardGuard::open()?;
+/// A write that has its place in the order of the writes.
+pub(crate) struct PendingWrite {
+    clipboard: Clipboard,
+    number: u64,
+    /// The sequence number of the clipboard when the write started.
+    sequence: u32,
+}
+
+impl PendingWrite {
+    /// Copies the data of `item` into global memory, then puts it on the
+    /// clipboard, unless a newer write is there.
+    pub(crate) fn finish(self, item: &ClipboardItem) -> Result<()> {
+        let data = ClipboardData::of(item)?;
+        let mut newest = self.clipboard.0.newest.lock();
+        if newest.number > self.number {
+            return Ok(());
+        }
+        // Each change of the clipboard counts up its sequence number. A
+        // change since the start of this write and after the newest write
+        // of the process comes from another app.
+        // SAFETY: the call has no preconditions.
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        if sequence != self.sequence && sequence != newest.sequence {
+            return Ok(());
+        }
+        {
+            let clipboard = ClipboardGuard::open()?;
+            data.put(&clipboard)?;
+        }
+        *newest = NewestWrite {
+            number: self.number,
+            // SAFETY: the call has no preconditions.
+            sequence: unsafe { GetClipboardSequenceNumber() },
+        };
+        Ok(())
+    }
+}
+
+/// The formats of a clipboard item, each copied into global memory.
+#[derive(Default)]
+struct ClipboardData(Vec<(u32, Owned<HGLOBAL>)>);
+
+impl ClipboardData {
+    fn of(item: &ClipboardItem) -> Result<Self> {
+        let mut data = Self::default();
+        let has_png = item.entries().iter().any(
+            |entry| matches!(entry, ClipboardEntry::Image(image) if image.format == ImageFormat::Png),
+        );
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::String(string) => write_string(&mut data, string)?,
+                ClipboardEntry::Image(image) => write_image(&mut data, image, has_png)?,
+                ClipboardEntry::ExternalPaths(_) => {}
+            }
+        }
+        Ok(data)
+    }
+
+    fn add<T>(&mut self, data: &[T], format: u32) -> Result<()> {
+        // SAFETY: the block holds `size_of_val(data)` bytes, and the copy
+        // writes as many to it while it is locked.
+        unsafe {
+            let global = Owned::new(GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(data))?);
+            let ptr = GlobalLock(*global);
+            anyhow::ensure!(!ptr.is_null(), "GlobalLock returned null");
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as _, data.len());
+            GlobalUnlock(*global).ok();
+            self.0.push((format, global));
+        }
+        Ok(())
+    }
+
+    /// Puts the formats on the open clipboard in place of its contents.
+    fn put(self, _open: &ClipboardGuard) -> Result<()> {
+        // SAFETY: the clipboard is open.
+        unsafe { EmptyClipboard()? };
+        for (format, global) in self.0 {
+            // SAFETY: the clipboard is open and `global` is an unlocked
+            // block that the process owns.
+            unsafe { SetClipboardData(format, Some(HANDLE(global.0)))? };
+            // The system owns the block once `SetClipboardData` succeeds.
+            std::mem::forget(global);
+        }
+        Ok(())
+    }
+}
+
+fn read_from_clipboard() -> Option<ClipboardItem> {
+    let _clip = ClipboardGuard::open().log_err()?;
 
     let mut entries = Vec::new();
     let mut have_text = false;
@@ -147,20 +267,6 @@ where
     }
 }
 
-fn set_clipboard_bytes<T>(data: &[T], format: u32) -> Result<()> {
-    unsafe {
-        let global = Owned::new(GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(data))?);
-        let ptr = GlobalLock(*global);
-        anyhow::ensure!(!ptr.is_null(), "GlobalLock returned null");
-        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as _, data.len());
-        GlobalUnlock(*global).ok();
-        SetClipboardData(format, Some(HANDLE(global.0)))?;
-        // SetClipboardData succeeded — the system now owns the memory.
-        std::mem::forget(global);
-    }
-    Ok(())
-}
-
 fn get_clipboard_string(format: u32) -> Option<String> {
     let locked = get_clipboard_data(format)?;
     let bytes = locked.as_bytes();
@@ -177,7 +283,7 @@ fn is_image_format(format: u32) -> bool {
     IMAGE_FORMATS_MAP.contains_key(&format) || format == CF_DIB.0 as u32
 }
 
-fn write_string(item: &ClipboardString) -> Result<()> {
+fn write_string(data: &mut ClipboardData, item: &ClipboardString) -> Result<()> {
     // CF_UNICODETEXT is null-terminated, so replace embedded NUL characters with spaces.
     let text = item.text.replace('\0', " ").replace("\r\n", "\n");
     // Windows applications expect CRLF line endings in CF_UNICODETEXT.
@@ -186,19 +292,23 @@ fn write_string(item: &ClipboardString) -> Result<()> {
         .encode_utf16()
         .chain(Some(0))
         .collect_vec();
-    set_clipboard_bytes(&wide, CF_UNICODETEXT.0 as u32)?;
+    data.add(&wide, CF_UNICODETEXT.0 as u32)?;
 
     if let Some(metadata) = item.metadata.as_ref() {
         let hash_bytes = ClipboardString::text_hash(&text).to_ne_bytes();
-        set_clipboard_bytes(&hash_bytes, *CLIPBOARD_HASH_FORMAT)?;
+        data.add(&hash_bytes, *CLIPBOARD_HASH_FORMAT)?;
 
         let wide: Vec<u16> = metadata.encode_utf16().chain(Some(0)).collect_vec();
-        set_clipboard_bytes(&wide, *CLIPBOARD_METADATA_FORMAT)?;
+        data.add(&wide, *CLIPBOARD_METADATA_FORMAT)?;
     }
     Ok(())
 }
 
-fn write_image(item: &Image) -> Result<()> {
+/// `has_png` tells that the clipboard item has a PNG image.
+fn write_image(data: &mut ClipboardData, item: &Image, has_png: bool) -> Result<()> {
+    if item.format == ImageFormat::Bmp {
+        write_dib(data, item.bytes())?;
+    }
     let native_format = match item.format {
         ImageFormat::Svg => Some(*CLIPBOARD_SVG_FORMAT),
         ImageFormat::Gif => Some(*CLIPBOARD_GIF_FORMAT),
@@ -207,17 +317,32 @@ fn write_image(item: &Image) -> Result<()> {
         _ => None,
     };
     if let Some(format) = native_format {
-        set_clipboard_bytes(item.bytes(), format)?;
+        data.add(item.bytes(), format)?;
     }
 
     // Also provide a PNG copy for broad compatibility.
     // SVG can't be rasterized by the image crate, so skip it.
-    if item.format != ImageFormat::Svg && native_format != Some(*CLIPBOARD_PNG_FORMAT) {
+    if item.format != ImageFormat::Svg && !has_png {
         if let Some(png_bytes) = convert_to_png(item.bytes(), item.format) {
-            set_clipboard_bytes(&png_bytes, *CLIPBOARD_PNG_FORMAT)?;
+            data.add(&png_bytes, *CLIPBOARD_PNG_FORMAT)?;
         }
     }
     Ok(())
+}
+
+/// Writes a BMP file as a DIB. Windows makes the other DIB formats from it.
+fn write_dib(data: &mut ClipboardData, bmp: &[u8]) -> Result<()> {
+    let (_, dib) = bmp
+        .split_at_checked(BMP_FILE_HEADER_SIZE)
+        .context("the BMP file has no header")?;
+    let (header_size, _) = dib
+        .split_first_chunk()
+        .context("the BMP file has no DIB header")?;
+    let format = match u32::from_le_bytes(*header_size) {
+        BITMAP_V5_HEADER_SIZE => CF_DIBV5,
+        _ => CF_DIB,
+    };
+    data.add(dib, format.0 as u32)
 }
 
 fn convert_to_png(bytes: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
@@ -345,14 +470,9 @@ fn gpui_to_image_format(value: ImageFormat) -> Option<image::ImageFormat> {
 struct ClipboardGuard;
 
 impl ClipboardGuard {
-    fn open() -> Option<Self> {
-        match unsafe { OpenClipboard(None) } {
-            Ok(()) => Some(Self),
-            Err(e) => {
-                log::error!("Failed to open clipboard: {e}");
-                None
-            }
-        }
+    fn open() -> Result<Self> {
+        unsafe { OpenClipboard(None) }.context("Failed to open clipboard")?;
+        Ok(Self)
     }
 }
 
@@ -396,7 +516,14 @@ impl Drop for LockedGlobal {
 }
 
 #[cfg(test)]
+pub(crate) fn read_dib_header_size(format: u32) -> Option<u32> {
+    let _clip = ClipboardGuard::open().ok()?;
+    let locked = get_clipboard_data(format)?;
+    Some(u32::from_le_bytes(*locked.as_bytes().first_chunk()?))
+}
+
+#[cfg(test)]
 pub(crate) fn read_raw_clipboard_text() -> Option<String> {
-    let _clip = ClipboardGuard::open()?;
+    let _clip = ClipboardGuard::open().ok()?;
     get_clipboard_string(CF_UNICODETEXT.0 as u32)
 }

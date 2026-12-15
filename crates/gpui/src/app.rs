@@ -2145,6 +2145,13 @@ impl App {
         self.platform.write_to_clipboard(item)
     }
 
+    /// Writes data to the platform clipboard with no wait on the main thread,
+    /// resolving once the data is there or a newer copy replaced it. A drop
+    /// of the task leaves the write running.
+    pub fn write_to_clipboard_async(&self, item: ClipboardItem) -> Task<Result<()>> {
+        self.platform.write_to_clipboard_async(item)
+    }
+
     /// Reads data from the primary selection buffer.
     /// Only available on Linux.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
