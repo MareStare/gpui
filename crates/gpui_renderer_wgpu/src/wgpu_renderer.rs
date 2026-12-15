@@ -1,6 +1,8 @@
 #[cfg(not(target_family = "wasm"))]
 use crate::device_retry::DeviceRetry;
 use crate::frame_failures::{FrameCheck, FrameFailures};
+#[cfg(not(target_family = "wasm"))]
+use crate::wgpu_context::ContextError;
 use crate::wgpu_custom_surface::as_wgpu_surface;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext, WgpuSurfaceFrame};
 use anyhow::{Context as _, Result};
@@ -428,8 +430,14 @@ impl WgpuRenderer {
                 (context, surface)
             }
             None => {
-                let (context, surface) =
-                    create_context_and_surface(source, compositor_gpu, &config, false)?;
+                let created = create_context_and_surface(source, compositor_gpu, &config, false);
+                let (context, surface) = match created {
+                    Ok(created) => created,
+                    // A native renderer must not start for this error: it would hide
+                    // the wrong GPU.
+                    Err(error @ ContextError::NoAdapterNamed(_)) => return Err(error.into()),
+                    Err(ContextError::Uncategorized(error)) => return Err(error),
+                };
                 (ctx_ref.insert(context), surface)
             }
         };
@@ -2935,31 +2943,41 @@ fn present_mode(
 }
 
 /// Creates the context on the first group of backends with an adapter that can draw
-/// to the window.
+/// to the window. It fails with the error of a missing name only when no group has the
+/// adapter that `WGPU_ADAPTER_NAME` names.
 #[cfg(not(target_family = "wasm"))]
 fn create_context_and_surface(
     source: &(impl SurfaceSource + ?Sized),
     compositor_gpu: Option<CompositorGpuHint>,
     config: &WgpuSurfaceConfig,
     reject_software: bool,
-) -> anyhow::Result<(WgpuContext, wgpu::Surface<'static>)> {
+) -> Result<(WgpuContext, wgpu::Surface<'static>), ContextError> {
+    let mut missing_name = None;
     let mut last_error = None;
     for backends in WgpuContext::backend_groups() {
         let instance = WgpuContext::instance(source.display(), backends);
-        let created = source.create_surface(&instance).and_then(|surface| {
-            let context =
-                WgpuContext::new(instance, &surface, config, compositor_gpu, reject_software)?;
-            Ok((context, surface))
-        });
-        match created {
-            Ok(created) => return Ok(created),
-            Err(error) => {
-                log::info!("No adapter on {backends:?} can draw to the window: {error:#}");
-                last_error = Some(error);
+        let created = match source.create_surface(&instance) {
+            Ok(surface) => {
+                WgpuContext::new(instance, &surface, config, compositor_gpu, reject_software)
+                    .map(|context| (context, surface))
             }
+            Err(error) => Err(ContextError::Uncategorized(error)),
+        };
+        let error = match created {
+            Ok(created) => return Ok(created),
+            Err(error) => error,
+        };
+        log::info!("No adapter on {backends:?} can draw to the window: {error}");
+        match error {
+            ContextError::NoAdapterNamed(name) => missing_name = Some(name),
+            ContextError::Uncategorized(error) => last_error = Some(error),
         }
     }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No wgpu backends to try")))
+    Err(match (last_error, missing_name) {
+        (Some(error), _) => ContextError::Uncategorized(error),
+        (None, Some(name)) => ContextError::NoAdapterNamed(name),
+        (None, None) => anyhow::anyhow!("No wgpu backends to try").into(),
+    })
 }
 
 #[cfg(not(target_family = "wasm"))]
