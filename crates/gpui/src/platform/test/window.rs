@@ -456,9 +456,25 @@ impl PlatformWindow for TestWindow {
         self.bounds().size
     }
 
+    /// Resizes the window in a later task, as a platform delivers the
+    /// resize as a window event. The caller updates the window, so the
+    /// resize callback cannot run inside this call.
     fn resize(&mut self, size: Size<Pixels>) {
-        let mut lock = self.0.lock();
-        lock.bounds.size = size;
+        let executor = self
+            .0
+            .lock()
+            .platform
+            .upgrade()
+            .expect("platform dropped")
+            .foreground_executor();
+        let window = Rc::downgrade(&self.0);
+        executor
+            .spawn(async move {
+                if let Some(window) = window.upgrade() {
+                    TestWindow(window).simulate_resize(size);
+                }
+            })
+            .detach();
     }
 
     fn scale_factor(&self) -> f32 {
