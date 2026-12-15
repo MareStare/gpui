@@ -3,6 +3,8 @@
 //! On macOS 14 and later a window is paced by its view's `CADisplayLink`
 //! ([`gpui_platform_apple::display_link::DisplayLink`]). Earlier systems use the shared
 //! `CVDisplayLink` registry described below ([`WindowFrameSource`]).
+//! A window off the screen has no running display link. A timer gives it the
+//! frames that GPUI asks for ([`TimerFrames`]).
 //!
 //! CVDisplayLink has no safe teardown: `CVDisplayLinkStop` merely flags the
 //! link's io thread to exit "soon" and returns immediately, and there is no
@@ -60,15 +62,24 @@ use core_graphics::display::CGDirectDisplayID;
 use dispatch2::{
     _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
 };
-use gpui::{FrameRequestSource, PlatformFrameSignal};
+use gpui::{BackgroundExecutor, ForegroundExecutor, FrameRequestSource, PlatformFrameSignal};
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
 use std::{
+    cell::Cell,
     collections::{BTreeMap, btree_map},
     ffi::c_void,
+    rc::{Rc, Weak},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
+
+/// The interval of the frames of [`TimerFrames`], as on a 60 Hz display.
+const TIMER_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// The shortest time between two frames of [`TimerFrames`]. Nobody sees an
+/// animation of a window off the screen, so it draws at 10 frames a second.
+const TIMER_FRAME_SPACING: Duration = Duration::from_millis(100);
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
 
@@ -289,6 +300,82 @@ fn unsubscribe(display_id: CGDirectDisplayID, subscriber_id: SubscriberId) {
         // A final output callback can still fire after this returns; it finds
         // no subscribers for this display and does nothing.
         unsafe { link.stop().log_err() };
+    }
+}
+
+/// The frames of a window that no display link paces. AppKit stops the display
+/// link of a window off the screen: covered, on another space, or on a display
+/// that sleeps. Then GPUI still gets each frame that it asks for, so that work
+/// that waits for a frame ends. A frame comes one interval after the request,
+/// and at least one spacing after the last frame, so that an animation of the
+/// window runs at a low rate. Scripts and tests drive windows that nobody sees
+/// this way.
+pub struct TimerFrames {
+    foreground_executor: ForegroundExecutor,
+    background_executor: BackgroundExecutor,
+    /// Gives GPUI a frame. Takes the time of the request.
+    frame: Box<dyn Fn(Option<Instant>)>,
+    /// Whether the window has no display link.
+    enabled: Cell<bool>,
+    /// Whether a frame waits for its timer.
+    armed: Cell<bool>,
+    /// When the last frame came.
+    last_frame: Cell<Option<Instant>>,
+}
+
+impl TimerFrames {
+    /// The source starts enabled: a window has no display link until it is on
+    /// the screen.
+    pub fn new(
+        foreground_executor: ForegroundExecutor,
+        background_executor: BackgroundExecutor,
+        frame: impl Fn(Option<Instant>) + 'static,
+    ) -> Self {
+        Self {
+            foreground_executor,
+            background_executor,
+            frame: Box::new(frame),
+            enabled: Cell::new(true),
+            armed: Cell::new(false),
+            last_frame: Cell::new(None),
+        }
+    }
+
+    /// Sets whether the window has no display link. A window that loses its
+    /// link gets one frame, for a request that the link did not serve.
+    pub fn set_enabled(self: &Rc<Self>, enabled: bool) {
+        let was_enabled = self.enabled.replace(enabled);
+        if enabled && !was_enabled {
+            self.wake();
+        }
+    }
+
+    /// Asks for a frame. Does nothing while a display link paces the window.
+    pub fn wake(self: &Rc<Self>) {
+        if !self.enabled.get() || self.armed.replace(true) {
+            return;
+        }
+        let requested_at = PlatformFrameSignal::capture(Instant::now);
+        let now = self.background_executor.now();
+        let spaced = self.last_frame.get().map_or(Duration::ZERO, |last| {
+            (last + TIMER_FRAME_SPACING).saturating_duration_since(now)
+        });
+        let this = Rc::downgrade(self);
+        let timer = self
+            .background_executor
+            .timer(TIMER_FRAME_INTERVAL.max(spaced));
+        self.foreground_executor
+            .spawn(async move {
+                timer.await;
+                if let Some(this) = Weak::upgrade(&this) {
+                    this.armed.set(false);
+                    if this.enabled.get() {
+                        this.last_frame.set(Some(this.background_executor.now()));
+                        (this.frame)(requested_at);
+                    }
+                }
+            })
+            .detach();
     }
 }
 
@@ -546,6 +633,68 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_frames_come_one_per_request_and_only_without_a_display_link() {
+        let dispatcher = gpui::TestDispatcher::new(0);
+        let frames = Rc::new(Cell::new(0));
+        let timer_frames = Rc::new(TimerFrames::new(
+            ForegroundExecutor::new(Arc::new(dispatcher.clone())),
+            BackgroundExecutor::new(Arc::new(dispatcher.clone())),
+            {
+                let frames = frames.clone();
+                move |_| frames.set(frames.get() + 1)
+            },
+        ));
+        let run = |duration| {
+            dispatcher.advance_clock(duration);
+            dispatcher.run_until_parked();
+            frames.replace(0)
+        };
+
+        assert_eq!(run(TIMER_FRAME_INTERVAL), 0, "no request, no frame");
+
+        timer_frames.wake();
+        timer_frames.wake();
+        dispatcher.run_until_parked();
+        assert_eq!(frames.get(), 0, "a frame waits for its interval");
+        assert_eq!(
+            run(TIMER_FRAME_INTERVAL),
+            1,
+            "requests in one interval share a frame"
+        );
+
+        timer_frames.wake();
+        assert_eq!(
+            run(TIMER_FRAME_INTERVAL),
+            0,
+            "a frame waits for its spacing after the last frame"
+        );
+        assert_eq!(run(TIMER_FRAME_SPACING - TIMER_FRAME_INTERVAL), 1);
+
+        timer_frames.set_enabled(false);
+        timer_frames.wake();
+        assert_eq!(
+            run(TIMER_FRAME_SPACING),
+            0,
+            "a display link paces the window"
+        );
+
+        timer_frames.set_enabled(true);
+        assert_eq!(
+            run(TIMER_FRAME_INTERVAL),
+            1,
+            "a window that loses its link gets a frame"
+        );
+
+        timer_frames.wake();
+        timer_frames.set_enabled(false);
+        assert_eq!(
+            run(TIMER_FRAME_SPACING),
+            0,
+            "a link that starts takes the request over"
+        );
+    }
 
     #[test]
     fn host_timestamp_preserves_request_age_at_different_clock_rates() {
