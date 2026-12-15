@@ -3,8 +3,8 @@ use std::{num::NonZeroUsize, rc::Rc, time::Duration};
 
 use crate::{
     AnyElement, App, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    ParentElement, SpringAnimation, SpringConfig, SpringPlayback, SpringState, SpringTarget, Task,
-    Window,
+    ParentElement, SpringAnimation, SpringConfig, SpringCoordinates, SpringPlayback, SpringState,
+    SpringVector, Task, Window,
 };
 
 pub use easing::*;
@@ -130,7 +130,8 @@ pub trait AnimationExt {
         }
     }
 
-    /// Renders this component or element at the value produced by a spring.
+    /// Renders this component or element at the value produced by springs, one
+    /// per coordinate of the target.
     ///
     /// The element ID preserves position and velocity across target changes.
     /// A newly mounted spring starts at its target unless configured with
@@ -140,10 +141,10 @@ pub trait AnimationExt {
         id: impl Into<ElementId>,
         animation: SpringAnimation<T>,
         animator: impl FnOnce(Self, T::Output) -> Self + 'static,
-    ) -> SpringAnimationElement<Self>
+    ) -> SpringAnimationElement<Self, T::Coordinates>
     where
         Self: Sized,
-        T: SpringTarget,
+        T: SpringVector,
         T::Output: 'static,
     {
         let SpringAnimation {
@@ -153,17 +154,18 @@ pub trait AnimationExt {
             initial,
             playback,
         } = animation;
-        let scalar_target = target.target();
         SpringAnimationElement {
             id: id.into(),
             element: Some(self),
             config,
-            target: scalar_target,
-            epsilon,
-            initial,
+            target: target.coordinates(),
+            tolerances: target
+                .tolerances()
+                .unwrap_or_else(|| T::Coordinates::splat(epsilon)),
+            initial: initial.map(|initial| initial.coordinates()),
             playback,
-            animator: Some(Box::new(move |this, value| {
-                animator(this, target.resolve(value))
+            animator: Some(Box::new(move |this, coordinates| {
+                animator(this, target.resolve_coordinates(coordinates))
             })),
         }
     }
@@ -179,19 +181,19 @@ pub struct AnimationElement<E> {
     animator: Box<dyn Fn(E, usize, f32) -> E + 'static>,
 }
 
-/// A GPUI element driven by a stateful spring.
-pub struct SpringAnimationElement<E> {
+/// A GPUI element driven by stateful springs, one per coordinate of its target.
+pub struct SpringAnimationElement<E, C> {
     id: ElementId,
     element: Option<E>,
     config: SpringConfig,
-    target: f32,
-    epsilon: f32,
-    initial: Option<f32>,
+    target: C,
+    tolerances: C,
+    initial: Option<C>,
     playback: SpringPlayback,
-    animator: Option<Box<dyn FnOnce(E, f32) -> E + 'static>>,
+    animator: Option<Box<dyn FnOnce(E, C) -> E + 'static>>,
 }
 
-impl<E: ParentElement> ParentElement for SpringAnimationElement<E> {
+impl<E: ParentElement, C> ParentElement for SpringAnimationElement<E, C> {
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
         let Some(element) = &mut self.element else {
             return;
@@ -201,10 +203,10 @@ impl<E: ParentElement> ParentElement for SpringAnimationElement<E> {
     }
 }
 
-impl<E> SpringAnimationElement<E> {
-    /// Returns a new [`SpringAnimationElement<E>`] after applying the given function
+impl<E, C> SpringAnimationElement<E, C> {
+    /// Returns a new [`SpringAnimationElement`] after applying the given function
     /// to the element being animated.
-    pub fn map_element(mut self, f: impl FnOnce(E) -> E) -> SpringAnimationElement<E> {
+    pub fn map_element(mut self, f: impl FnOnce(E) -> E) -> Self {
         self.element = self.element.map(f);
         self
     }
@@ -264,16 +266,67 @@ impl AnimationState {
     }
 }
 
-struct SpringElementState {
-    spring: SpringState,
-    target: f32,
+struct SpringElementState<C> {
+    /// The position of the spring of each coordinate.
+    positions: C,
+    /// The velocity of the spring of each coordinate.
+    velocities: C,
+    target: C,
     config: SpringConfig,
-    initial: f32,
+    initial: C,
     playback: SpringPlayback,
     updated_at: Instant,
 }
 
-impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
+impl<C: SpringCoordinates> SpringElementState<C> {
+    fn new(
+        initial: C,
+        target: C,
+        config: SpringConfig,
+        playback: SpringPlayback,
+        now: Instant,
+    ) -> Self {
+        Self {
+            positions: initial,
+            velocities: C::splat(0.0),
+            target,
+            config,
+            initial,
+            playback,
+            updated_at: now,
+        }
+    }
+
+    fn rest_at(&mut self, positions: C) {
+        self.positions = positions;
+        self.velocities = C::splat(0.0);
+    }
+
+    /// Calls `f` with the index, the spring and the target of each
+    /// coordinate, and keeps the spring that it returns.
+    fn update_springs(&mut self, mut f: impl FnMut(usize, SpringState, f32) -> SpringState) {
+        let springs = self
+            .positions
+            .as_mut()
+            .iter_mut()
+            .zip(self.velocities.as_mut())
+            .zip(self.target.as_ref());
+        for (i, ((position, velocity), &target)) in springs.enumerate() {
+            let spring = f(
+                i,
+                SpringState {
+                    position: *position,
+                    velocity: *velocity,
+                },
+                target,
+            );
+            *position = spring.position;
+            *velocity = spring.velocity;
+        }
+    }
+}
+
+impl<E: IntoElement + 'static, C: SpringCoordinates> Element for SpringAnimationElement<E, C> {
     type RequestLayoutState = AnyElement;
     type PrepaintState = ();
 
@@ -294,23 +347,21 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
         window.with_element_state(global_id.unwrap(), |state, window| {
             let now = cx.background_executor().now();
-            let initial = self.initial.unwrap_or(self.target);
-            let mut state = state.unwrap_or_else(|| SpringElementState {
-                spring: SpringState {
-                    position: initial,
-                    velocity: 0.0,
-                },
-                target: self.target,
-                config: self.config,
-                initial,
-                playback: self.playback,
-                updated_at: now,
+            let mut state = state.unwrap_or_else(|| {
+                SpringElementState::new(
+                    self.initial.unwrap_or(self.target),
+                    self.target,
+                    self.config,
+                    self.playback,
+                    now,
+                )
             });
 
             let elapsed = now.duration_since(state.updated_at).as_secs_f32();
             match state.playback {
                 SpringPlayback::Running => {
-                    state.spring = state.config.step(state.spring, state.target, elapsed);
+                    let config = state.config;
+                    state.update_springs(|_, spring, target| config.step(spring, target, elapsed));
                 }
                 SpringPlayback::Paused
                 | SpringPlayback::Stopped
@@ -324,42 +375,43 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
             let done = match self.playback {
                 SpringPlayback::Running => {
                     if cx.reduce_motion() {
-                        state.spring = SpringState {
-                            position: state.target,
-                            velocity: 0.0,
-                        };
+                        state.rest_at(state.target);
                         true
                     } else {
-                        let done =
-                            state
-                                .config
-                                .is_settled(state.spring, state.target, self.epsilon);
-                        if done {
-                            state.spring = SpringState {
-                                position: state.target,
-                                velocity: 0.0,
-                            };
-                        }
+                        let mut done = true;
+                        let config = state.config;
+                        let tolerances = self.tolerances.as_ref();
+                        state.update_springs(|i, spring, target| {
+                            let tolerance = tolerances[i];
+                            // A target that is not a number rests at once. A
+                            // spring that it broke rests at the next target.
+                            let broken = !(target.is_finite()
+                                && spring.position.is_finite()
+                                && spring.velocity.is_finite());
+                            if broken || config.is_settled(spring, target, tolerance) {
+                                SpringState {
+                                    position: target,
+                                    velocity: 0.0,
+                                }
+                            } else {
+                                done = false;
+                                spring
+                            }
+                        });
                         done
                     }
                 }
                 SpringPlayback::Paused => true,
                 SpringPlayback::Stopped => {
-                    state.spring.velocity = 0.0;
+                    state.velocities = C::splat(0.0);
                     true
                 }
                 SpringPlayback::Completed => {
-                    state.spring = SpringState {
-                        position: state.target,
-                        velocity: 0.0,
-                    };
+                    state.rest_at(state.target);
                     true
                 }
                 SpringPlayback::Cancelled => {
-                    state.spring = SpringState {
-                        position: state.initial,
-                        velocity: 0.0,
-                    };
+                    state.rest_at(state.initial);
                     true
                 }
             };
@@ -368,7 +420,7 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
 
             let element = self.element.take().expect("should only be called once");
             let animator = self.animator.take().expect("should only be called once");
-            let mut element = animator(element, state.spring.position).into_any_element();
+            let mut element = animator(element, state.positions).into_any_element();
 
             if !done {
                 window.next_frame.animations += 1;
@@ -655,6 +707,91 @@ mod tests {
         }
     }
 
+    /// A position whose two coordinates spring on their own.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Position(f32, f32);
+
+    impl SpringVector for Position {
+        type Output = Position;
+
+        type Coordinates = [f32; 2];
+
+        fn coordinates(&self) -> Self::Coordinates {
+            [self.0, self.1]
+        }
+
+        fn resolve_coordinates(&self, [x, y]: Self::Coordinates) -> Self::Output {
+            Position(x, y)
+        }
+    }
+
+    struct MultiSpringTestView {
+        target: Position,
+        rendered: Rc<RefCell<Vec<Position>>>,
+    }
+
+    impl Render for MultiSpringTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let rendered = self.rendered.clone();
+            let animation =
+                SpringAnimation::new(SpringConfig::critically_damped(Duration::from_millis(200)))
+                    .to(self.target)
+                    .from(Position(0.0, 0.0))
+                    .with_epsilon(0.01);
+            div().with_spring("multi-spring", animation, move |this, position| {
+                rendered.borrow_mut().push(position);
+                this.left(px(position.0)).top(px(position.1))
+            })
+        }
+    }
+
+    /// An offset in pixels that settles within half a pixel.
+    #[derive(Clone, Copy)]
+    struct Offset(f32);
+
+    impl SpringVector for Offset {
+        type Output = f32;
+
+        type Coordinates = [f32; 1];
+
+        fn coordinates(&self) -> Self::Coordinates {
+            [self.0]
+        }
+
+        fn resolve_coordinates(&self, [offset]: Self::Coordinates) -> Self::Output {
+            offset
+        }
+
+        fn tolerances(&self) -> Option<Self::Coordinates> {
+            Some([0.5])
+        }
+    }
+
+    /// A glide of 300 pixels in 120 ms, with the tolerance of the offset or
+    /// with the default epsilon.
+    struct GlideTestView {
+        to: f32,
+        in_pixels: bool,
+    }
+
+    impl Render for GlideTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let config = SpringConfig::critically_damped(Duration::from_millis(120));
+            let el = div();
+            if self.in_pixels {
+                let animation = SpringAnimation::new(config)
+                    .to(Offset(self.to))
+                    .from(Offset(0.0));
+                el.with_spring("glide", animation, |this, x| this.left(px(x)))
+                    .into_any_element()
+            } else {
+                let animation = SpringAnimation::new(config).to(self.to).from(0.0);
+                el.with_spring("glide", animation, |this, x| this.left(px(x)))
+                    .into_any_element()
+            }
+        }
+    }
+
     impl Render for SyncedAnimationTestView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let record_deltas = |deltas: Rc<RefCell<Vec<f32>>>| {
@@ -909,6 +1046,84 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_each_coordinate_springs_on_its_own(cx: &mut TestAppContext) {
+        let rendered = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.open_window(size(px(100.0), px(100.0)), {
+            let rendered = rendered.clone();
+            move |_, _| MultiSpringTestView {
+                target: Position(100.0, -50.0),
+                rendered,
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(*rendered.borrow(), vec![Position(0.0, 0.0)]);
+        assert!(
+            animating(&window, cx),
+            "a moving spring is an animation of the frame"
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(50));
+        assert!(simulate_next_frame(&window, cx) > 0);
+        let midway = *rendered.borrow().last().unwrap();
+        assert!(0.0 < midway.0 && midway.0 < 100.0, "{midway:?}");
+        // Both coordinates cover the same share of their distance.
+        assert!(
+            (midway.0 / 100.0 - midway.1 / -50.0).abs() < 1e-4,
+            "{midway:?}"
+        );
+
+        // The first coordinate turns back with its velocity. The second one
+        // keeps its target and its course.
+        window
+            .update(cx, |view, _, cx| {
+                view.target = Position(0.0, -50.0);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(5));
+        assert!(simulate_next_frame(&window, cx) > 0);
+        let turned = *rendered.borrow().last().unwrap();
+        assert!(turned.0 > midway.0, "{turned:?}");
+        assert!(turned.1 < midway.1, "{turned:?}");
+
+        for _ in 0..100 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            if simulate_next_frame(&window, cx) == 0 {
+                break;
+            }
+        }
+        assert_eq!(*rendered.borrow().last().unwrap(), Position(0.0, -50.0));
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+        assert!(!animating(&window, cx));
+    }
+
+    #[gpui::test]
+    fn test_a_glide_in_pixels_settles_near_its_duration(cx: &mut TestAppContext) {
+        let mut glide = |in_pixels| {
+            let window = cx.open_window(size(px(400.0), px(100.0)), |_, _| GlideTestView {
+                to: 300.0,
+                in_pixels,
+            });
+            cx.run_until_parked();
+            let mut elapsed = Duration::ZERO;
+            while elapsed < Duration::from_secs(1) {
+                cx.executor().advance_clock(Duration::from_millis(8));
+                elapsed += Duration::from_millis(8);
+                if simulate_next_frame(&window, cx) == 0 {
+                    break;
+                }
+            }
+            elapsed
+        };
+        let in_pixels = glide(true);
+        assert!(in_pixels <= Duration::from_millis(180), "{in_pixels:?}");
+        // The default epsilon is a thousandth of a pixel here.
+        let fine = glide(false);
+        assert!(fine >= Duration::from_millis(240), "{fine:?}");
+    }
+
+    #[gpui::test]
     fn test_paused_spring_resumes_with_its_velocity(cx: &mut TestAppContext) {
         let rendered_values = Rc::new(RefCell::new(Vec::new()));
         let window = cx.open_window(size(px(100.0), px(100.0)), {
@@ -1049,6 +1264,38 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(*rendered_values.borrow().last().unwrap(), px(100.0));
         assert_eq!(simulate_next_frame(&window, cx), 0);
+    }
+
+    #[gpui::test]
+    fn test_spring_animation_rests_at_a_target_that_is_not_a_number(cx: &mut TestAppContext) {
+        let rendered_values = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.open_window(size(px(100.0), px(100.0)), {
+            let rendered_values = rendered_values.clone();
+            move |_, _| SpringAnimationTestView {
+                target: px(0.0),
+                initial: None,
+                playback: SpringPlayback::Running,
+                rendered_values,
+            }
+        });
+        cx.run_until_parked();
+        let retarget = |target: Pixels, cx: &mut TestAppContext| {
+            window
+                .update(cx, |view, _, cx| {
+                    view.target = target;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(16));
+            let frames = simulate_next_frame(&window, cx);
+            (*rendered_values.borrow().last().unwrap(), frames)
+        };
+
+        let (value, frames) = retarget(px(f32::NAN), cx);
+        assert!(value.0.is_nan());
+        assert_eq!(frames, 0, "a target that is not a number draws no frames");
+        assert_eq!(retarget(px(50.0), cx), (px(50.0), 0));
     }
 
     #[gpui::test]
