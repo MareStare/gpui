@@ -1,4 +1,5 @@
-use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
+use crate::wgpu_custom_surface::as_wgpu_surface;
+use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext, WgpuSurfaceFrame};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
@@ -67,7 +68,9 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    /// Whether the opaque pass draws the opaque rectangles, in place of the
+    /// quad pass.
+    opaque_pass: u32,
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -225,16 +228,6 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
-    /// Read by the headless renderer to create its render target.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(
-            test,
-            feature = "bench-support",
-            feature = "test-support",
-            feature = "headless"
-        )
-    ))]
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
 }
@@ -528,6 +521,56 @@ impl WgpuRenderer {
             last_surface_error: None,
             needs_redraw: false,
         })
+    }
+}
+
+/// Begins a render pass of the main pass. The depth buffer starts clear: only the
+/// opaque pass writes it, and a frame that continues its main pass has no opaque pass.
+fn begin_main_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    frame_view: &wgpu::TextureView,
+    depth_view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+    globals: &wgpu::BindGroup,
+    mut queries: Option<&mut (dyn FrameQueries + 'static)>,
+) -> wgpu::RenderPass<'a> {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("main_pass"),
+        timestamp_writes: queries
+            .as_deref_mut()
+            .and_then(|queries| queries.timestamp_writes()),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: frame_view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(0.0),
+                store: wgpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    });
+    if let Some(queries) = queries {
+        queries.pass_began(&mut pass);
+    }
+    pass.set_bind_group(0, globals, &[]);
+    pass
+}
+
+fn end_main_pass(
+    mut pass: wgpu::RenderPass<'_>,
+    queries: Option<&mut (dyn FrameQueries + 'static)>,
+) {
+    if let Some(queries) = queries {
+        queries.pass_ending(&mut pass);
     }
 }
 
@@ -1306,15 +1349,6 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
-            #[cfg(all(
-                not(target_family = "wasm"),
-                any(
-                    test,
-                    feature = "bench-support",
-                    feature = "test-support",
-                    feature = "headless"
-                )
-            ))]
             target_format,
             max_texture_size,
         }
@@ -1408,6 +1442,13 @@ impl WgpuRendererCore {
                 )
             })?;
         let depth_scale = quad_depth_scale(scene.quads.len());
+        // Custom surfaces draw outside the main pass with no depth test, so
+        // the quads above them must draw after them, in the order of the
+        // scene.
+        let opaque_pass = !scene
+            .surfaces
+            .iter()
+            .any(|surface| as_wgpu_surface(surface).is_some());
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],
             path_paint_base: instance_bindings.path_tiles.paint_base,
@@ -1415,7 +1456,7 @@ impl WgpuRendererCore {
             depth_scale,
             quad_count: scene.quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            pad: 0,
+            opaque_pass: opaque_pass as u32,
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,
@@ -1442,41 +1483,23 @@ impl WgpuRendererCore {
                 });
 
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main_pass"),
-                timestamp_writes: queries
-                    .as_deref_mut()
-                    .and_then(|queries| queries.timestamp_writes()),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            if let Some(queries) = queries.as_deref_mut() {
-                queries.pass_began(&mut pass);
-            }
-            pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
-
-            self.draw_instances(
-                &instance_bindings.quads,
-                &self.resources().pipelines.opaque_quads,
-                instance_range(0..scene.quads.len()),
-                &mut pass,
+            let mut pass = begin_main_pass(
+                &mut encoder,
+                frame_view,
+                depth_view,
+                wgpu::LoadOp::Clear(clear_color),
+                &self.resources().globals_bind_group,
+                queries.as_deref_mut(),
             );
+
+            if opaque_pass {
+                self.draw_instances(
+                    &instance_bindings.quads,
+                    &self.resources().pipelines.opaque_quads,
+                    instance_range(0..scene.quads.len()),
+                    &mut pass,
+                );
+            }
 
             let viewport_width = size.width.0 as f32;
             let viewport_height = size.height.0 as f32;
@@ -1567,16 +1590,42 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    PrimitiveBatch::Surfaces(range) => {
+                        let custom = scene.surfaces[range]
+                            .iter()
+                            .filter_map(|surface| Some((surface, as_wgpu_surface(surface)?)));
+                        let mut custom = custom.peekable();
+                        if custom.peek().is_none() {
+                            continue;
+                        }
+                        end_main_pass(pass, queries.as_deref_mut());
+                        for (surface, content) in custom {
+                            let resources = self.resources();
+                            content.draw(WgpuSurfaceFrame {
+                                device: &resources.device,
+                                queue: &resources.queue,
+                                encoder: &mut encoder,
+                                target: frame_view,
+                                target_format: self.target_format,
+                                target_size: size,
+                                bounds: surface.bounds,
+                                content_mask: surface.content_mask.bounds,
+                            });
+                        }
+                        pass = begin_main_pass(
+                            &mut encoder,
+                            frame_view,
+                            depth_view,
+                            wgpu::LoadOp::Load,
+                            &self.resources().globals_bind_group,
+                            queries.as_deref_mut(),
+                        );
+                    }
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
             }
-            if let Some(queries) = queries {
-                queries.pass_ending(&mut pass);
-            }
+            end_main_pass(pass, queries);
         }
 
         self.resources()
@@ -3009,21 +3058,49 @@ mod tests {
             };
             renderer.render_scene(scene, device_size(32, 32))?;
         }
-        renderer.render_scene_to_image(&quad_scene, device_size(32, 32))?;
+        // A custom surface splits the main pass in two. The frame counts both.
+        struct EmptySurface;
+        impl crate::WgpuSurface for EmptySurface {
+            fn draw(&self, _: crate::WgpuSurfaceFrame<'_>) {}
+        }
+        let mut surface_scene = Scene::default();
+        surface_scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red()));
+        surface_scene.insert_primitive(gpui::PaintSurface {
+            order: 0,
+            bounds: Bounds {
+                origin: gpui::point(gpui::ScaledPixels(0.), gpui::ScaledPixels(0.)),
+                size: gpui::size(gpui::ScaledPixels(32.), gpui::ScaledPixels(32.)),
+            },
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: gpui::point(gpui::ScaledPixels(0.), gpui::ScaledPixels(0.)),
+                    size: gpui::size(gpui::ScaledPixels(32.), gpui::ScaledPixels(32.)),
+                },
+            },
+            content: gpui::SurfaceContent::Custom(crate::wgpu_custom_surface(Rc::new(
+                EmptySurface,
+            ))),
+        });
+        surface_scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::blue()));
+        surface_scene.finish();
+        renderer.render_scene(&surface_scene, device_size(32, 32))?;
 
         let stats = renderer.take_gpu_stats()?;
-        let expected_frames = |supported: bool| if supported { frame_count } else { 0 };
+        let expected_frames = |supported: bool| if supported { frame_count + 1 } else { 0 };
         assert_eq!(stats.frame_times.len(), expected_frames(has_timestamps));
         assert_eq!(
             stats.fragment_shader_invocations.len(),
             expected_frames(has_pass_statistics)
         );
-        // Invocations are deterministic, and adding a path draws more fragments.
-        for (frame, invocations) in stats.fragment_shader_invocations.iter().enumerate() {
-            assert_eq!(invocations, &stats.fragment_shader_invocations[frame % 2]);
-        }
-        if let [quad_frame, path_frame, ..] = stats.fragment_shader_invocations.as_slice() {
-            assert!(path_frame > quad_frame && *quad_frame > 0);
+        if let Some((surface_frame, frames)) = stats.fragment_shader_invocations.split_last() {
+            // Invocations are deterministic, and adding a path draws more fragments.
+            for (frame, invocations) in frames.iter().enumerate() {
+                assert_eq!(invocations, &frames[frame % 2]);
+            }
+            let (quad_frame, path_frame) = (frames[0], frames[1]);
+            assert!(path_frame > quad_frame && quad_frame > 0);
+            // The quad after the surface draws in the second pass.
+            assert!(*surface_frame >= 2 * 32 * 32, "{surface_frame}");
         }
 
         assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
