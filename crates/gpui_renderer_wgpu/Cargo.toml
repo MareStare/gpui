@@ -16,11 +16,11 @@ doctest = false
 
 [features]
 default = []
-bench-support = ["gpui/bench-support", "dep:image"]
+bench-support = ["gpui/bench-support"]
 font-kit = ["dep:font-kit"]
-test-support = ["gpui/test-support", "dep:image"]
+test-support = ["gpui/test-support"]
 # The headless renderer of `gpui::headless_platform`.
-headless = ["gpui/headless", "dep:image"]
+headless = ["gpui/headless"]
 
 [dependencies]
 gpui.workspace = true
@@ -29,7 +29,7 @@ bytemuck.workspace = true
 cosmic-text = "0.19.0"
 etagere.workspace = true
 itertools.workspace = true
-image = { workspace = true, optional = true }
+image.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 profiling.workspace = true
@@ -59,7 +59,6 @@ wgpu = { workspace = true, features = ["webgl"] }
 [dev-dependencies]
 criterion.workspace = true
 gpui = { path = "../../crates/gpui", default-features = false , package = "gpui", features = ["bench-support"] }
-image.workspace = true
 # Validate shaders with the same Naga version that wgpu uses at runtime.
 naga = { version = "31.0.1", features = ["wgsl-in"] }
 unicode-script.workspace = true

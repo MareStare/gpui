@@ -1751,15 +1751,15 @@ mod tests {
     }
 
     impl PlatformHeadlessRenderer for RecordingRenderer {
-        fn render_scene_to_image(
+        fn render_scene_to_pending_image(
             &mut self,
             _scene: &crate::Scene,
             size: crate::Size<crate::DevicePixels>,
-        ) -> Result<image::RgbaImage> {
-            Ok(image::RgbaImage::new(
+        ) -> Result<crate::PendingImage> {
+            Ok(crate::PendingImage::ready(image::RgbaImage::new(
                 size.width.0.max(1) as u32,
                 size.height.0.max(1) as u32,
-            ))
+            )))
         }
 
         fn render_scene(
@@ -1918,15 +1918,15 @@ mod tests {
         }
 
         impl PlatformHeadlessRenderer for UnsupportedRenderer {
-            fn render_scene_to_image(
+            fn render_scene_to_pending_image(
                 &mut self,
                 _scene: &crate::Scene,
                 size: crate::Size<crate::DevicePixels>,
-            ) -> Result<image::RgbaImage> {
-                Ok(image::RgbaImage::new(
+            ) -> Result<crate::PendingImage> {
+                Ok(crate::PendingImage::ready(image::RgbaImage::new(
                     size.width.0.max(1) as u32,
                     size.height.0.max(1) as u32,
-                ))
+                )))
             }
 
             fn render_scene(

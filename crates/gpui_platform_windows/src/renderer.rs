@@ -73,12 +73,11 @@ pub(crate) trait WindowRendererExt {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()>;
-    #[cfg(feature = "test-support")]
-    fn render_to_image(
+    fn render_to_pending_image(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
-    ) -> Result<image::RgbaImage>;
+    ) -> Result<gpui::PendingImage>;
     fn gpu_specs(&self) -> Result<GpuSpecs>;
 }
 
@@ -97,15 +96,17 @@ impl WindowRendererExt for Renderer {
         }
     }
 
-    #[cfg(feature = "test-support")]
-    fn render_to_image(
+    fn render_to_pending_image(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
-    ) -> Result<image::RgbaImage> {
+    ) -> Result<gpui::PendingImage> {
         match self {
-            Self::Wgpu { .. } => anyhow::bail!("The wgpu renderer renders to no image"),
-            Self::Native(renderer) => renderer.0.render_to_image(scene, background_appearance),
+            Self::Wgpu { renderer, .. } => renderer.render_to_pending_image(scene),
+            Self::Native(renderer) => renderer
+                .0
+                .render_to_image(scene, background_appearance)
+                .map(gpui::PendingImage::ready),
         }
     }
 

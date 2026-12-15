@@ -15,14 +15,14 @@ path = "src/gpui_renderer_d3d11.rs"
 doctest = false
 
 [features]
-test-support = ["gpui/test-support", "dep:image"]
+test-support = ["gpui/test-support"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 anyhow.workspace = true
 etagere.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
-image = { workspace = true, optional = true }
+image.workspace = true
 itertools.workspace = true
 log.workspace = true
 parking_lot.workspace = true

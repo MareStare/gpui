@@ -14,7 +14,6 @@ use gpui::{
     Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
-#[cfg(feature = "test-support")]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
 };
@@ -513,8 +512,7 @@ impl D3D11Renderer {
     /// the window need never be shown or visible (the macOS headless path
     /// goes through MetalRenderer; this is the Windows analogue). Draws into
     /// the existing render target, copies it into a `D3D11_USAGE_STAGING`
-    /// texture, maps it, and converts BGRA to RGBA.
-    #[cfg(feature = "test-support")]
+    /// texture, maps it, and converts it to straight RGBA.
     pub fn render_to_image(
         &mut self,
         scene: &Scene,
@@ -579,10 +577,7 @@ impl D3D11Renderer {
             }
             context.Unmap(&staging, 0);
         }
-        // The render target is BGRA; image::RgbaImage expects RGBA.
-        for px in pixels.chunks_exact_mut(4) {
-            px.swap(0, 2);
-        }
+        gpui::rgba_of_render_target(&mut pixels, true);
         image::RgbaImage::from_raw(width, height, pixels)
             .context("Failed to build RgbaImage from staging readback")
     }

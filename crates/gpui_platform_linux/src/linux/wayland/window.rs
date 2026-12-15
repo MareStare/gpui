@@ -2134,6 +2134,14 @@ impl PlatformWindow for WaylandWindow {
         self.0.schedule_frame();
     }
 
+    fn render_to_pending_image(&self, scene: &Scene) -> anyhow::Result<gpui::PendingImage> {
+        self.borrow_mut()
+            .renderer
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("The window has no renderer"))?
+            .render_to_pending_image(scene)
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.borrow()
             .renderer

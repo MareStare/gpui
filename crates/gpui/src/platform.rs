@@ -2,6 +2,7 @@ mod app_menu;
 mod cursor_image;
 mod keyboard;
 mod keystroke;
+mod pending_image;
 mod platform_info;
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -54,8 +55,6 @@ use futures::channel::oneshot;
 use gpui_scheduler::Instant;
 pub use gpui_scheduler::RunnableMeta;
 use gpui_util::collections::FxHashMap;
-#[cfg(any(test, gpui_test_platform))]
-use image::RgbaImage;
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
 use image::{DynamicImage, Frame, Rgba};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -87,6 +86,7 @@ pub use app_menu::*;
 pub use cursor_image::*;
 pub use keyboard::*;
 pub use keystroke::*;
+pub use pending_image::*;
 
 /// Whether the platform is presenting a window's frames.
 ///
@@ -1626,24 +1626,34 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         None
     }
 
-    /// Renders the given scene to a texture and returns the pixel data as an RGBA image.
-    /// This does not present the frame to screen - useful for visual testing where we want
-    /// to capture what would be rendered without displaying it or requiring the window to be visible.
-    #[cfg(any(test, feature = "test-support"))]
-    fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
-        anyhow::bail!("render_to_image not implemented for this platform")
+    /// Submits a render of the given scene to a texture, and returns the image that the
+    /// GPU draws. This does not present the frame to screen - useful for visual testing where
+    /// we want to capture what would be rendered without displaying it or requiring the window
+    /// to be visible. A renderer that cannot read the image later, such as DirectX, reads it
+    /// in this call.
+    fn render_to_pending_image(&self, _scene: &Scene) -> Result<PendingImage> {
+        anyhow::bail!("render_to_pending_image not implemented for this platform")
     }
 }
 
 /// A renderer for headless windows that can produce real rendered output.
 #[cfg(any(test, gpui_test_platform))]
 pub trait PlatformHeadlessRenderer {
-    /// Render a scene and return the result as an RGBA image.
+    /// Submit a render of a scene, and return the image that the GPU draws.
+    fn render_scene_to_pending_image(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<PendingImage>;
+
+    /// Render a scene and return the result as an RGBA image. It waits for the GPU.
     fn render_scene_to_image(
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> Result<RgbaImage>;
+    ) -> Result<image::RgbaImage> {
+        self.render_scene_to_pending_image(scene, size)?.wait()
+    }
 
     /// Whether the renderer draws the custom surfaces of a scene.
     fn draws_custom_surfaces(&self) -> bool {

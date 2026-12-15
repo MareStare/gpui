@@ -212,4 +212,8 @@ impl WgpuWindowRenderer {
     pub fn take_force_render(&mut self) -> bool {
         self.renderer.take_force_render()
     }
+
+    pub fn render_to_pending_image(&mut self, scene: &Scene) -> Result<gpui::PendingImage> {
+        self.renderer.render_to_pending_image(scene)
+    }
 }

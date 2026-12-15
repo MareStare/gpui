@@ -88,7 +88,8 @@ impl WindowGpu {
         })
     }
 
-    /// Sets the size of the surface configuration for `size`. Returns whether it changed.
+    /// Sets the size of the surface configuration for `size`, and drops the offscreen
+    /// target of the old size. Returns whether it changed.
     pub(super) fn set_size(&mut self, size: Size<DevicePixels>) -> bool {
         let (width, height) = surface_extent(size, self.core.max_texture_size);
         if (width, height) == (self.surface_config.width, self.surface_config.height) {
@@ -96,6 +97,11 @@ impl WindowGpu {
         }
         self.surface_config.width = width;
         self.surface_config.height = height;
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.core.offscreen_target = None;
+        }
         true
     }
 

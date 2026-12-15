@@ -87,6 +87,15 @@ impl DeviceErrorState {
         last_error.1.clone()
     }
 
+    /// A state of a lost device.
+    #[cfg(test)]
+    pub(crate) fn lost() -> Self {
+        Self {
+            lost: AtomicBool::new(true),
+            ..Self::default()
+        }
+    }
+
     /// The generation an observer should start from to see only errors raised after
     /// this call, for a renderer joining a device other renderers already used.
     pub fn current_generation(&self) -> u64 {
@@ -213,7 +222,7 @@ impl WgpuContext {
     }
 
     #[cfg(any(test, headless_renderer))]
-    fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+    pub(crate) fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         let instance = Self::headless_instance();
         let device_id_filter = Self::device_id_filter();
         let adapter_name = Self::adapter_name_filter();

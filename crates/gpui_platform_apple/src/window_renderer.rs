@@ -86,8 +86,7 @@ pub trait WindowRendererExt {
     fn set_presents_with_transaction(&mut self, presents_with_transaction: bool);
     fn destroy(&mut self);
     fn draw(&mut self, scene: &Scene);
-    #[cfg(any(test, feature = "test-support"))]
-    fn render_to_image(&mut self, scene: &Scene) -> Result<image::RgbaImage>;
+    fn render_to_pending_image(&mut self, scene: &Scene) -> Result<gpui::PendingImage>;
 }
 
 impl WindowRendererExt for Renderer {
@@ -139,11 +138,10 @@ impl WindowRendererExt for Renderer {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    fn render_to_image(&mut self, scene: &Scene) -> Result<image::RgbaImage> {
+    fn render_to_pending_image(&mut self, scene: &Scene) -> Result<gpui::PendingImage> {
         match self {
-            Self::Wgpu { .. } => anyhow::bail!("The wgpu renderer renders to no image"),
-            Self::Native(renderer) => renderer.render_to_image(scene),
+            Self::Wgpu { renderer, .. } => renderer.render_to_pending_image(scene),
+            Self::Native(renderer) => renderer.render_to_pending_image(scene),
         }
     }
 }
