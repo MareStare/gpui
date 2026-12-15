@@ -1317,6 +1317,21 @@ pub(super) fn is_within_click_distance(a: Point<Pixels>, b: Point<Pixels>) -> bo
     diff.x.abs() <= DOUBLE_CLICK_DISTANCE && diff.y.abs() <= DOUBLE_CLICK_DISTANCE
 }
 
+/// The `PinchEvent::delta` of a pinch whose scale since its start goes from
+/// `previous` to `scale`, and stores `scale` in `previous`. Wayland and X11
+/// report the scale since the start of the gesture, and the delta scales the
+/// current zoom. A scale that is not finite and positive gives no step and
+/// keeps `previous`.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn pinch_delta(previous: &mut f32, scale: f32) -> f32 {
+    if !(scale.is_finite() && scale > 0.0) {
+        return 0.0;
+    }
+    let delta = scale / *previous - 1.0;
+    *previous = scale;
+    delta
+}
+
 /// Creates an XKB context for keymaps supplied by Wayland or X11.
 ///
 /// Server keymaps are already resolved and need no local keyboard definitions.
@@ -2057,6 +2072,24 @@ mod tests {
             writer.join().unwrap();
             assert_eq!(bytes, payload);
         }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn the_steps_of_a_pinch_scale_by_the_scale_of_the_gesture() {
+        // A scale that is not finite and positive gives no step, and the next
+        // step goes from the last valid scale.
+        let scales = [1.25, 0.0, 1.5, f32::NAN, 2.0, f32::INFINITY, -1.0, 0.5];
+        let mut previous = 1.0;
+        let zoom = scales.into_iter().fold(1.0, |zoom, scale| {
+            let delta = pinch_delta(&mut previous, scale);
+            if !(scale.is_finite() && scale > 0.0) {
+                assert_eq!(delta, 0.0, "{scale}");
+            }
+            zoom * (1.0 + delta)
+        });
+        assert!((zoom - 0.5_f32).abs() < 1e-6, "{zoom}");
+        assert_eq!(previous, 0.5);
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
