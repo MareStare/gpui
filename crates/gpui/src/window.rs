@@ -1086,6 +1086,7 @@ pub(crate) struct Frame {
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
     accessed_element_states: Vec<(GlobalElementId, TypeId)>,
+    layout_nodes: Vec<LayoutId>,
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
@@ -1127,6 +1128,7 @@ pub(crate) struct PrepaintStateIndex {
     deferred_draws_index: usize,
     dispatch_tree_index: usize,
     accessed_element_states_index: usize,
+    layout_nodes_index: usize,
     line_layout_index: LineLayoutIndex,
     animations: usize,
 }
@@ -1139,6 +1141,7 @@ pub(crate) struct PaintIndex {
     mouse_listeners_index: usize,
     input_handlers_index: usize,
     cursor_styles_index: usize,
+    window_control_hitboxes_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
@@ -1165,6 +1168,7 @@ impl Frame {
             window_active: false,
             element_states: FxHashMap::default(),
             accessed_element_states: Vec::new(),
+            layout_nodes: Vec::new(),
             mouse_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
@@ -1197,6 +1201,7 @@ impl Frame {
     pub(crate) fn clear(&mut self) {
         self.element_states.clear();
         self.accessed_element_states.clear();
+        self.layout_nodes.clear();
         self.mouse_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
@@ -5008,6 +5013,7 @@ impl Window {
             deferred_draws_index: self.next_frame.deferred_draws.len(),
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
+            layout_nodes_index: self.next_frame.layout_nodes.len(),
             line_layout_index: self.text_system.layout_index(),
             animations: self.next_frame.animations,
         }
@@ -5035,6 +5041,13 @@ impl Window {
                 .iter()
                 .map(|(id, type_id)| (id.clone(), *type_id)),
         );
+        let layout_engine = self.layout_engine.as_mut().unwrap();
+        for &id in &self.rendered_frame.layout_nodes
+            [range.start.layout_nodes_index..range.end.layout_nodes_index]
+        {
+            layout_engine.keep_node(id);
+            self.next_frame.layout_nodes.push(id);
+        }
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
         self.next_frame.animations += range.end.animations - range.start.animations;
@@ -5079,6 +5092,7 @@ impl Window {
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
+            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
@@ -5098,6 +5112,12 @@ impl Window {
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
+                .iter()
+                .cloned(),
+        );
+        self.next_frame.window_control_hitboxes.extend(
+            self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
+                ..range.end.window_control_hitboxes_index]
                 .iter()
                 .cloned(),
         );
@@ -5309,6 +5329,9 @@ impl Window {
             self.next_frame
                 .accessed_element_states
                 .truncate(index.accessed_element_states_index);
+            self.next_frame
+                .layout_nodes
+                .truncate(index.layout_nodes_index);
             self.text_system.truncate_layouts(index.line_layout_index);
             self.next_frame.animations = index.animations;
         }
@@ -6416,13 +6439,15 @@ impl Window {
         let scale_factor = self.scale_factor();
 
         let scope = self.element_id_stack.hash();
-        self.layout_engine.as_mut().unwrap().request_layout(
+        let id = self.layout_engine.as_mut().unwrap().request_layout(
             scope,
             &style,
             rem_size,
             scale_factor,
             &cx.layout_id_buffer,
-        )
+        );
+        self.next_frame.layout_nodes.push(id);
+        id
     }
 
     /// Add a node to the layout tree for the current frame. Instead of taking a `Style` and children,
@@ -6506,7 +6531,7 @@ impl Window {
         let rem_size = self.rem_size();
         let scale_factor = self.scale_factor();
         let scope = self.element_id_stack.hash();
-        self.layout_engine.as_mut().unwrap().request_keyed_measure(
+        let id = self.layout_engine.as_mut().unwrap().request_keyed_measure(
             scope,
             style,
             rem_size,
@@ -6514,7 +6539,9 @@ impl Window {
             key,
             reuse,
             measure,
-        )
+        );
+        self.next_frame.layout_nodes.push(id);
+        id
     }
 
     /// Drops the layout nodes kept from earlier frames, so the next frame builds its
@@ -9213,13 +9240,13 @@ mod tests {
         ContentMask, Context, Corners, CursorStyle, DevicePixels, DispatchPhase, DragMoveEvent,
         Empty, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent,
         FocusHandle, FontId, GlyphId, InputEvent as _, InteractiveElement as _, IntoElement,
-        KeyDownEvent, Keystroke, LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-        MouseUpEvent, ParentElement, Pixels, PlatformAtlas as _, PlatformInput, Point, Render,
-        RenderGlyphParams, RenderImage, RenderSvgParams, RequestFrameOptions, ScaledPixels,
-        SharedString, StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState,
-        TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
-        WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
-        prelude::FluentBuilder as _, px, size,
+        KeyDownEvent, Keystroke, LongPressEvent, Modifiers, MouseButton, MouseDownEvent,
+        MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformAtlas as _, PlatformInput,
+        Point, Render, RenderGlyphParams, RenderImage, RenderSvgParams, RequestFrameOptions,
+        ScaledPixels, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled,
+        TestAppContext, ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline,
+        UnderlineStyle, Window, WindowAppearance, WindowBounds, WindowControlArea, WindowOptions,
+        canvas, div, hsla, point, prelude::FluentBuilder as _, px, size,
     };
 
     #[gpui::test]
@@ -10134,6 +10161,48 @@ mod tests {
             cache.resolve_glyph(params, &text_system, &atlas).unwrap();
         }
         assert!(cache.entries.len() <= super::MAX_GLYPH_CACHE_ENTRIES);
+    }
+
+    struct TitleBarView;
+
+    impl Render for TitleBarView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("title-bar")
+                .size_full()
+                .window_control_area(WindowControlArea::Drag)
+        }
+    }
+
+    struct CachedTitleBarRoot {
+        title_bar: Entity<TitleBarView>,
+    }
+
+    impl Render for CachedTitleBarRoot {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                self.title_bar
+                    .clone()
+                    .cached(StyleRefinement::default().w_full().h(px(30.))),
+            )
+        }
+    }
+
+    /// A cached view keeps its window control areas in the frames that reuse
+    /// its paint.
+    #[gpui::test]
+    fn test_reused_view_keeps_window_control_areas(cx: &mut TestAppContext) {
+        let (root, cx) = cx.add_window_view(|_, cx| CachedTitleBarRoot {
+            title_bar: cx.new(|_| TitleBarView),
+        });
+        cx.run_until_parked();
+        for _ in 0..2 {
+            root.update(cx, |_, cx| cx.notify());
+            cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+            assert_eq!(cx.hit_test_window_control(), Some(WindowControlArea::Drag));
+            cx.simulate_mouse_move(point(px(10.), px(40.)), None, Modifiers::default());
+            assert_eq!(cx.hit_test_window_control(), None);
+        }
     }
 
     struct EmptyView;

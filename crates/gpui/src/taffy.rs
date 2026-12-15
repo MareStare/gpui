@@ -159,6 +159,9 @@ struct LayoutScope {
 }
 
 struct CachedNode {
+    /// The scope the node was requested in, and its place among the nodes of the scope.
+    scope: PathHash,
+    ordinal: usize,
     /// What the node's Taffy style was converted from, compared before converting again.
     style: LayoutStyle,
     /// The last frame the node was requested in.
@@ -240,6 +243,20 @@ impl TaffyLayoutEngine {
         self.computed_layouts.clear();
     }
 
+    /// Keeps a node that was requested last frame, when the view that requested it is
+    /// reused and requests no nodes.
+    pub(crate) fn keep_node(&mut self, id: LayoutId) {
+        // A clear of the cache drops the nodes of the last frame.
+        let Some(node) = self.cache.nodes.get(node_key(id.0)) else {
+            return;
+        };
+        if let Some(scope) = self.cache.scopes.get_mut(&node.scope)
+            && scope.nodes.get(node.ordinal) == Some(&id.0)
+        {
+            scope.requested = scope.requested.max(node.ordinal + 1);
+        }
+    }
+
     pub fn request_layout(
         &mut self,
         scope: PathHash,
@@ -315,7 +332,8 @@ impl TaffyLayoutEngine {
         let cache = &mut self.cache;
 
         let frame = cache.frame;
-        let scope = cache.scopes.entry(scope).or_default();
+        let scope_key = scope;
+        let scope = cache.scopes.entry(scope_key).or_default();
         let ordinal = scope.requested;
         scope.requested += 1;
         let id = if let Some(&id) = scope.nodes.get(ordinal) {
@@ -342,12 +360,16 @@ impl TaffyLayoutEngine {
             let id = if let Some(id) = cache.free_nodes.pop() {
                 taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
                 let node = &mut cache.nodes[node_key(id)];
+                node.scope = scope_key;
+                node.ordinal = ordinal;
                 node.style = style;
                 node.stretched = false;
                 id
             } else {
                 let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
                 let node = CachedNode {
+                    scope: scope_key,
+                    ordinal,
                     style,
                     frame,
                     stretched: false,
