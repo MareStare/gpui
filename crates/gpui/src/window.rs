@@ -9936,6 +9936,25 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_resize_keeps_the_pointer_of_the_last_pointer_event(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let mut platform_window = cx.test_window(window.into());
+        let pointer = point(px(120.), px(80.));
+        platform_window.simulate_input(
+            MouseMoveEvent {
+                position: pointer,
+                ..Default::default()
+            }
+            .to_platform_input(),
+        );
+        platform_window.simulate_resize(size(px(400.), px(300.)));
+        let mouse_position = window
+            .update(cx, |_, window, _| window.mouse_position())
+            .unwrap();
+        assert_eq!(mouse_position, pointer);
+    }
+
+    #[gpui::test]
     fn test_resize_updates_layout_viewport(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
         let new_size = size(px(320.), px(240.));

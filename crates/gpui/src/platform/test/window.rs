@@ -1,10 +1,11 @@
 use crate::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
-    HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
-    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform,
-    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId,
+    FileDropEvent, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform,
+    PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TestDisplay,
+    TestPlatform, TextInputConfiguration, TextInputStateChange, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets, WindowParams,
+    WindowVisibility,
 };
 use gpui_util::ResultExt as _;
 #[cfg(any(test, feature = "test-support"))]
@@ -49,6 +50,8 @@ pub(crate) struct TestWindowState {
     visual_viewport_callback: Option<Box<dyn FnMut()>>,
     insets: WindowInsets,
     insets_callback: Option<Box<dyn FnMut(WindowInsets)>>,
+    /// Where the system cursor is. It follows the simulated pointer events.
+    mouse_position: Point<Pixels>,
     virtual_keyboard_requests: usize,
     virtual_keyboard_dismissals: usize,
     moved_callback: Option<Box<dyn FnMut()>>,
@@ -144,6 +147,7 @@ impl TestWindow {
             visual_viewport_callback: None,
             insets: WindowInsets::default(),
             insets_callback: None,
+            mouse_position: Point::default(),
             virtual_keyboard_requests: 0,
             virtual_keyboard_dismissals: 0,
             moved_callback: None,
@@ -388,8 +392,14 @@ impl TestWindow {
         self.0.lock().request_frame_callback = Some(callback);
     }
 
+    /// Delivers an input event to the window. A pointer event first moves
+    /// the system cursor to its position, as a real pointer moves before
+    /// the platform reports it.
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
         let mut lock = self.0.lock();
+        if let Some(position) = system_cursor_position(&event) {
+            lock.mouse_position = position;
+        }
         let Some(mut callback) = lock.input_callback.take() else {
             return false;
         };
@@ -405,6 +415,33 @@ impl TestWindow {
 
     pub fn set_start_external_drag_result(&self, result: bool) {
         self.0.lock().start_external_drag_result = result;
+    }
+}
+
+/// The position of the system cursor that a pointer event reports. A touch
+/// moves no cursor.
+fn system_cursor_position(event: &PlatformInput) -> Option<Point<Pixels>> {
+    match event {
+        PlatformInput::MouseDown(event) => Some(event.position),
+        PlatformInput::MouseUp(event) => Some(event.position),
+        PlatformInput::MouseMove(event) => Some(event.position),
+        PlatformInput::MouseExited(event) => Some(event.position),
+        PlatformInput::MousePressure(event) => Some(event.position),
+        PlatformInput::Scroll(event) => Some(event.position),
+        PlatformInput::Pinch(event) => Some(event.position),
+        PlatformInput::FileDrop(
+            FileDropEvent::Entered { position, .. }
+            | FileDropEvent::Pending { position }
+            | FileDropEvent::Submit { position },
+        ) => Some(*position),
+        PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended)
+        | PlatformInput::KeyDown(_)
+        | PlatformInput::KeyUp(_)
+        | PlatformInput::ModifiersChanged(_)
+        | PlatformInput::LongPress(_)
+        | PlatformInput::TouchDrag(_)
+        | PlatformInput::BackGesture(_)
+        | PlatformInput::Touch(_) => None,
     }
 }
 
@@ -490,7 +527,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        Point::default()
+        self.0.lock().mouse_position
     }
 
     fn modifiers(&self) -> crate::Modifiers {
