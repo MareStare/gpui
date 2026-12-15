@@ -1481,6 +1481,13 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Set the disabled state for this element. Assistive tech then reports
+    /// that the element takes no input.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = disabled;
+        self
+    }
+
     /// Set the toggled state for this element.
     fn aria_toggled(mut self, toggled: accesskit::Toggled) -> Self {
         self.interactivity().aria.toggled = Some(toggled);
@@ -2280,6 +2287,7 @@ pub(crate) struct AriaProperties {
     pub(crate) keyshortcuts: Option<SharedString>,
     pub(crate) selected: Option<bool>,
     pub(crate) expanded: Option<bool>,
+    pub(crate) disabled: bool,
     pub(crate) toggled: Option<accesskit::Toggled>,
     pub(crate) numeric_value: Option<f64>,
     pub(crate) min_numeric_value: Option<f64>,
@@ -3751,6 +3759,9 @@ impl Interactivity {
         }
         if let Some(expanded) = self.aria.expanded {
             node.set_expanded(expanded);
+        }
+        if self.aria.disabled {
+            node.set_disabled();
         }
         if let Some(toggled) = self.aria.toggled {
             node.set_toggled(toggled);
@@ -6773,6 +6784,49 @@ mod tests {
             Some(stops[0].id),
             "{shape:?}: a press skips it"
         );
+    }
+
+    /// Two buttons, one disabled.
+    struct AriaDisabledButtons;
+
+    impl Render for AriaDisabledButtons {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let button =
+                |id: &'static str| div().id(id).role(accesskit::Role::Button).size(px(20.));
+            div()
+                .child(
+                    button("disabled")
+                        .aria_label("disabled")
+                        .aria_disabled(true),
+                )
+                .child(button("enabled").aria_label("enabled").aria_disabled(false))
+        }
+    }
+
+    /// `aria_disabled` marks the node of the element disabled for assistive
+    /// tech.
+    #[test]
+    fn aria_disabled_marks_the_node_disabled() {
+        let mut cx = TestAppContext::single();
+        let window: AnyWindowHandle = cx.add_window(|_, _| AriaDisabledButtons).into();
+        cx.update_window(window, |_, window, cx| {
+            window.a11y.connect();
+            window.draw(cx).clear(cx);
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let update = window.a11y.last_tree_update().unwrap();
+            let disabled = |label: &str| {
+                let (_, node) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .unwrap();
+                node.is_disabled()
+            };
+            assert!(disabled("disabled"));
+            assert!(!disabled("enabled"));
+        })
+        .unwrap();
     }
 
     /// A list of three rows of 40 px that shows 50 px, and a list after it.
