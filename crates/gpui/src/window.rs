@@ -9,23 +9,23 @@ use crate::taffy::TaffyLayoutEngine;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
-    BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
-    Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
-    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
-    GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, PenEvent, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorImage,
+    CursorRequest, CursorStyle, Decorations, DevicePixels, DispatchActionListener, DispatchNodeId,
+    DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId,
+    Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference,
+    IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
+    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, PenEvent, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -777,10 +777,11 @@ type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 pub(crate) type AnyMouseListener =
     Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
 
+/// A cursor to show over a hitbox, or over the whole window with no hitbox.
 #[derive(Clone)]
-pub(crate) struct CursorStyleRequest {
+pub(crate) struct HitboxCursorRequest {
     pub(crate) hitbox_id: Option<HitboxId>,
-    pub(crate) style: CursorStyle,
+    pub(crate) cursor: CursorRequest,
 }
 
 #[derive(Default, Eq, PartialEq)]
@@ -1101,7 +1102,7 @@ pub(crate) struct Frame {
     readers: FxHashMap<EntityId, SmallVec<[EntityId; 2]>>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
-    pub(crate) cursor_styles: Vec<CursorStyleRequest>,
+    pub(crate) cursors: Vec<HitboxCursorRequest>,
     pub(crate) painted_images: Vec<RenderImageParams>,
     /// The areas that the tooltips of this frame show in. With none, they show anywhere.
     pub(crate) tooltip_confines: Vec<Bounds<Pixels>>,
@@ -1212,7 +1213,7 @@ pub(crate) struct PaintIndex {
     painted_quads_index: usize,
     mouse_listeners_index: usize,
     input_handlers_index: usize,
-    cursor_styles_index: usize,
+    cursors_index: usize,
     window_control_hitboxes_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
@@ -1289,7 +1290,7 @@ impl Frame {
             readers: FxHashMap::default(),
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
-            cursor_styles: Vec::new(),
+            cursors: Vec::new(),
             painted_images: Vec::new(),
             tooltip_confines: Vec::new(),
             tooltip_floor: PrepaintStateIndex::default(),
@@ -1320,7 +1321,7 @@ impl Frame {
         self.scene.clear();
         self.input_handlers.clear();
         self.tooltip_requests.clear();
-        self.cursor_styles.clear();
+        self.cursors.clear();
         self.painted_images.clear();
         self.tooltip_confines.clear();
         self.tooltip_floor = PrepaintStateIndex::default();
@@ -1347,16 +1348,16 @@ impl Frame {
         }
     }
 
-    pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> {
-        self.cursor_styles
+    pub(crate) fn cursor(&self, window: &Window) -> Option<&CursorRequest> {
+        self.cursors
             .iter()
             .rev()
-            .fold_while(None, |style, request| match request.hitbox_id {
-                None => Done(Some(request.style)),
-                Some(hitbox_id) => Continue(style.or_else(|| {
+            .fold_while(None, |cursor, request| match request.hitbox_id {
+                None => Done(Some(&request.cursor)),
+                Some(hitbox_id) => Continue(cursor.or_else(|| {
                     hitbox_id
                         .is_hovered_ignoring_last_input(window)
-                        .then_some(request.style)
+                        .then_some(&request.cursor)
                 })),
             })
             .into_inner()
@@ -3144,7 +3145,7 @@ impl Window {
                 "cached": self.modifiers,
                 "platform": platform_window.modifiers(),
             },
-            "cursor_style": self.rendered_frame.cursor_style(self),
+            "cursor_style": self.rendered_frame.cursor(self).map(|cursor| cursor.style),
             "frame": {
                 "dirty": self.invalidator.is_dirty(),
                 "needs_present": self.needs_present.get(),
@@ -5266,7 +5267,7 @@ impl Window {
             painted_quads_index: self.next_frame.painted_quads.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
-            cursor_styles_index: self.next_frame.cursor_styles.len(),
+            cursors_index: self.next_frame.cursors.len(),
             window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
@@ -5285,9 +5286,8 @@ impl Window {
             &self.rendered_frame.painted_quads
                 [range.start.painted_quads_index..range.end.painted_quads_index],
         );
-        self.next_frame.cursor_styles.extend(
-            self.rendered_frame.cursor_styles
-                [range.start.cursor_styles_index..range.end.cursor_styles_index]
+        self.next_frame.cursors.extend(
+            self.rendered_frame.cursors[range.start.cursors_index..range.end.cursors_index]
                 .iter()
                 .cloned(),
         );
@@ -5353,11 +5353,23 @@ impl Window {
     /// Updates the cursor style at the platform level. This method should only be called
     /// during the paint phase of element drawing.
     pub fn set_cursor_style(&mut self, style: CursorStyle, hitbox: &Hitbox) {
-        self.invalidator.debug_assert_paint();
-        self.next_frame.cursor_styles.push(CursorStyleRequest {
-            hitbox_id: Some(hitbox.id),
-            style,
-        });
+        self.push_cursor(Some(hitbox.id), style.into());
+    }
+
+    /// Shows `image` as the cursor over the hitbox, like `set_cursor_style`.
+    /// A platform with no image cursors shows `fallback`. This method should
+    /// only be called during the paint phase of element drawing.
+    pub fn set_cursor_image(
+        &mut self,
+        image: Arc<CursorImage>,
+        fallback: CursorStyle,
+        hitbox: &Hitbox,
+    ) {
+        let cursor = CursorRequest {
+            style: fallback,
+            image: Some(image),
+        };
+        self.push_cursor(Some(hitbox.id), cursor);
     }
 
     /// Updates the cursor style for the entire window at the platform level. A cursor
@@ -5365,11 +5377,15 @@ impl Window {
     /// `set_cursor_style`. This method should only be called during the paint
     /// phase of element drawing.
     pub fn set_window_cursor_style(&mut self, style: CursorStyle) {
+        self.push_cursor(None, style.into());
+    }
+
+    /// Requests `cursor` over the hitbox, or over the whole window with no hitbox.
+    fn push_cursor(&mut self, hitbox_id: Option<HitboxId>, cursor: CursorRequest) {
         self.invalidator.debug_assert_paint();
-        self.next_frame.cursor_styles.push(CursorStyleRequest {
-            hitbox_id: None,
-            style,
-        })
+        self.next_frame
+            .cursors
+            .push(HitboxCursorRequest { hitbox_id, cursor });
     }
 
     /// Sets a tooltip to be rendered for the upcoming frame. This method should only be called
@@ -7047,11 +7063,15 @@ impl Window {
         // Set the cursor only if we're the active window.
         if self.is_window_hovered() {
             // A drag can start before the next paint records its cursor in the frame.
-            let style = cx
-                .active_drag_cursor_style()
-                .or_else(|| self.rendered_frame.cursor_style(self))
-                .unwrap_or(CursorStyle::Arrow);
-            cx.platform.set_cursor_style(style);
+            let cursor = match cx.active_drag_cursor_style() {
+                Some(style) => CursorRequest::from(style),
+                None => self
+                    .rendered_frame
+                    .cursor(self)
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            cx.platform.set_cursor(cursor);
         }
     }
 

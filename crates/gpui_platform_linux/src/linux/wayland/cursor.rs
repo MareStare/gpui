@@ -2,151 +2,103 @@ use crate::linux::Globals;
 use crate::linux::{DEFAULT_CURSOR_ICON_NAME, log_cursor_icon_warning};
 use anyhow::{Context as _, anyhow};
 use gpui_util::ResultExt;
+use gpui_util::collections::FxHashMap;
 
 use wayland_client::Connection;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::protocol::{wl_pointer::WlPointer, wl_shm::WlShm};
-use wayland_cursor::{CursorImageBuffer, CursorTheme};
+use wayland_client::protocol::wl_shm::WlShm;
+use wayland_cursor::CursorImageBuffer;
 
-pub(crate) struct Cursor {
-    loaded_theme: Option<LoadedTheme>,
+/// The cursor theme. It gives the buffer of each cursor icon.
+pub(crate) struct CursorTheme {
+    /// None for the default theme.
+    name: Option<String>,
     size: u32,
-    scaled_size: u32,
-    surface: WlSurface,
+
+    /// The theme of each scaled size that an icon was asked for. None for a size
+    /// that failed to load.
+    loaded: FxHashMap<u32, Option<wayland_cursor::CursorTheme>>,
     shm: WlShm,
     connection: Connection,
 }
 
-pub(crate) struct LoadedTheme {
-    theme: CursorTheme,
-    name: Option<String>,
-    scaled_size: u32,
-}
-
-impl Drop for Cursor {
-    fn drop(&mut self) {
-        self.loaded_theme.take();
-        self.surface.destroy();
-    }
-}
-
-impl Cursor {
+impl CursorTheme {
     pub fn new(connection: &Connection, globals: &Globals, size: u32) -> Self {
-        let mut this = Self {
-            loaded_theme: None,
+        Self {
+            name: None,
             size,
-            scaled_size: size,
-            surface: globals.compositor.create_surface(&globals.qh, ()),
+            loaded: FxHashMap::default(),
             shm: globals.shm.clone(),
             connection: connection.clone(),
-        };
-        this.set_theme_internal(None);
-        this
-    }
-
-    fn set_theme_internal(&mut self, theme_name: Option<String>) {
-        if let Some(loaded_theme) = self.loaded_theme.as_ref()
-            && loaded_theme.name == theme_name
-            && loaded_theme.scaled_size == self.scaled_size
-        {
-            return;
-        }
-        let result = if let Some(theme_name) = theme_name.as_ref() {
-            CursorTheme::load_from_name(
-                &self.connection,
-                self.shm.clone(),
-                theme_name,
-                self.scaled_size,
-            )
-        } else {
-            CursorTheme::load(&self.connection, self.shm.clone(), self.scaled_size)
-        };
-        if let Some(theme) = result
-            .context("Wayland: Failed to load cursor theme")
-            .log_err()
-        {
-            self.loaded_theme = Some(LoadedTheme {
-                theme,
-                name: theme_name,
-                scaled_size: self.scaled_size,
-            });
         }
     }
 
-    pub fn set_theme(&mut self, theme_name: String) {
-        self.set_theme_internal(Some(theme_name));
-    }
-
-    fn set_scaled_size(&mut self, scaled_size: u32) {
-        self.scaled_size = scaled_size;
-        let theme_name = self
-            .loaded_theme
-            .as_ref()
-            .and_then(|loaded_theme| loaded_theme.name.clone());
-        self.set_theme_internal(theme_name);
+    pub fn set_theme(&mut self, name: String) {
+        if self.name.as_ref() != Some(&name) {
+            self.name = Some(name);
+            self.loaded.clear();
+        }
     }
 
     pub fn set_size(&mut self, size: u32) {
-        self.size = size;
-        self.set_scaled_size(size);
+        if self.size != size {
+            self.size = size;
+            self.loaded.clear();
+        }
     }
 
-    pub fn set_icon(
-        &mut self,
-        wl_pointer: &WlPointer,
-        serial_id: u32,
-        cursor_icon_names: &[&str],
-        scale: i32,
-    ) {
-        self.set_scaled_size(self.size * scale as u32);
+    /// The buffer of the first icon of `cursor_icon_names` in the theme,
+    /// or of the default icon, for a buffer scale of `scale`.
+    pub fn icon(&mut self, cursor_icon_names: &[&str], scale: i32) -> Option<&CursorImageBuffer> {
+        let scaled_size = self.size * scale as u32;
+        let (connection, shm, theme_name) = (&self.connection, &self.shm, &self.name);
+        let theme = self
+            .loaded
+            .entry(scaled_size)
+            .or_insert_with(|| load_theme(connection, shm, theme_name.as_deref(), scaled_size))
+            .as_mut()?;
 
-        let Some(loaded_theme) = &mut self.loaded_theme else {
-            log::warn!("Wayland: Unable to load cursor themes");
-            return;
-        };
-        let theme = &mut loaded_theme.theme;
-
-        let buffer: &CursorImageBuffer;
-        'outer: {
-            for cursor_icon_name in cursor_icon_names {
-                if let Some(cursor) = theme.get_cursor(cursor_icon_name) {
-                    buffer = &cursor[0];
-                    break 'outer;
-                }
-            }
-
-            if let Some(cursor) = theme.get_cursor(DEFAULT_CURSOR_ICON_NAME) {
-                buffer = &cursor[0];
+        let found = cursor_icon_names
+            .iter()
+            .copied()
+            .find(|name| theme.get_cursor(name).is_some());
+        let name = match found {
+            Some(name) => name,
+            None if theme.get_cursor(DEFAULT_CURSOR_ICON_NAME).is_some() => {
                 log_cursor_icon_warning(anyhow!(
                     "wayland: Unable to get cursor icon {:?}. \
                     Using default cursor icon: '{}'",
                     cursor_icon_names,
                     DEFAULT_CURSOR_ICON_NAME
                 ));
-            } else {
+                DEFAULT_CURSOR_ICON_NAME
+            }
+            None => {
                 log_cursor_icon_warning(anyhow!(
                     "wayland: Unable to fallback on default cursor icon '{}' for theme '{}'",
                     DEFAULT_CURSOR_ICON_NAME,
-                    loaded_theme.name.as_deref().unwrap_or("default")
+                    self.name.as_deref().unwrap_or("default")
                 ));
-                return;
+                return None;
             }
-        }
-
-        let (width, height) = buffer.dimensions();
-        let (hot_x, hot_y) = buffer.hotspot();
-
-        self.surface.set_buffer_scale(scale);
-
-        wl_pointer.set_cursor(
-            serial_id,
-            Some(&self.surface),
-            hot_x as i32 / scale,
-            hot_y as i32 / scale,
-        );
-
-        self.surface.attach(Some(buffer), 0, 0);
-        self.surface.damage(0, 0, width as i32, height as i32);
-        self.surface.commit();
+        };
+        theme.get_cursor(name).map(|cursor| &cursor[0])
     }
+}
+
+/// Loads the theme `name`, or the default theme, with icons of `size` pixels.
+fn load_theme(
+    connection: &Connection,
+    shm: &WlShm,
+    name: Option<&str>,
+    size: u32,
+) -> Option<wayland_cursor::CursorTheme> {
+    let result = match name {
+        Some(name) => {
+            wayland_cursor::CursorTheme::load_from_name(connection, shm.clone(), name, size)
+        }
+        None => wayland_cursor::CursorTheme::load(connection, shm.clone(), size),
+    };
+    result
+        .context("Wayland: Failed to load cursor theme")
+        .log_err()
 }

@@ -1,17 +1,17 @@
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, TimerFrames, WindowFrameSource, events::platform_input_from_native,
-    kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
-    ns_string, pen::pen_event, renderer,
+    image_cursor, kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType,
+    kTISTypeKeyboardInputMode, ns_string, pen::pen_event, renderer,
 };
 use anyhow::Result;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
-    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
-    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
-    KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PenEvent, Pixels, PlatformAtlas, PlatformDisplay,
+    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorRequest, CursorStyle,
+    ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
+    KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PenEvent, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
@@ -383,14 +383,14 @@ pub(crate) fn convert_mouse_position(position: NSPoint, window_height: Pixels) -
     )
 }
 
-/// Stores the cursor style on the active GPUI window and invalidates its cursor rects.
+/// Stores the cursor on the active GPUI window and invalidates its cursor rects.
 ///
 /// # Safety
 ///
 /// This function is not thread safe. Callers must ensure this is called on the AppKit main
 /// thread because it reads the active AppKit window and updates GPUI window state associated
 /// with Objective-C objects.
-pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
+pub(crate) unsafe fn set_active_window_cursor(cursor: CursorRequest) {
     // SAFETY: The caller guarantees AppKit main-thread access. `is_gpui_window` ensures the
     // window has our WINDOW_STATE_IVAR before reading it.
     unsafe {
@@ -411,8 +411,8 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
 
         let window_state = get_window_state(&*active_window);
         let mut window_state = window_state.lock();
-        if window_state.cursor_style != style {
-            window_state.cursor_style = style;
+        if window_state.cursor != cursor {
+            window_state.cursor = cursor;
             let _: () = msg_send![
                 window_state.native_window,
                 invalidateCursorRectsForView: window_state.native_view.as_ptr()
@@ -673,7 +673,7 @@ struct MacWindowState {
     native_view: NonNull<AnyObject>,
     blurred_view: Option<*mut AnyObject>,
     background_appearance: WindowBackgroundAppearance,
-    cursor_style: CursorStyle,
+    cursor: CursorRequest,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
     /// The frames while `frame_source` paces none.
@@ -1248,7 +1248,7 @@ impl MacWindow {
                     native_view: native_view_ptr,
                     blurred_view: None,
                     background_appearance: WindowBackgroundAppearance::Opaque,
-                    cursor_style: CursorStyle::Arrow,
+                    cursor: CursorRequest::default(),
                     cursor_visible,
                     frame_source,
                     timer_frames: Rc::new(timer_frames),
@@ -2463,7 +2463,7 @@ impl PlatformWindow for MacWindow {
                 .map(|visibility| format!("{visibility:?}")),
             "activated_at_least_once": state.activated_least_once,
             "cursor": {
-                "cached_style": state.cursor_style,
+                "cached_style": state.cursor.style,
                 "cached_visible": state.cursor_visible.load(Ordering::Relaxed),
             },
         })
@@ -2968,17 +2968,23 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
         let _: () = msg_send![super(this, class!(NSView)), resetCursorRects];
 
         let window_state = get_window_state(this);
-        let cursor_style = {
+        let CursorRequest {
+            style: cursor_style,
+            image,
+        } = {
             let lock = window_state.lock();
             if native_views::native_view_sets_cursor(&lock) {
                 return;
             }
-            lock.cursor_style
+            lock.cursor.clone()
         };
 
-        let cursor = native_cursor(cursor_style);
-
         let bounds: NSRect = msg_send![this, bounds];
+        if let Some(cursor) = image.and_then(|image| image_cursor::cursor(&image)) {
+            let _: () = msg_send![this, addCursorRect: bounds, cursor: &*cursor];
+            return;
+        }
+        let cursor = native_cursor(cursor_style);
         let _: () = msg_send![this, addCursorRect: bounds, cursor: cursor];
     }
 }

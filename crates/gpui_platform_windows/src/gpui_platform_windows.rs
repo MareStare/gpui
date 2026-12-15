@@ -9,6 +9,7 @@ mod dispatcher;
 mod display;
 mod events;
 mod graphics;
+mod image_cursor;
 mod keyboard;
 mod platform;
 mod system_notifications;

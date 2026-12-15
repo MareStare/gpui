@@ -7,7 +7,7 @@
 
 use crate::ScreenCaptureSource;
 use crate::{
-    ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
+    ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorRequest,
     ForegroundExecutor, Keymap, Menu, MenuItem, OwnedMenu, PathPromptError, PathPromptOptions,
     Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
     PlatformWindow, Task, TestDispatcher, WindowAppearance, WindowParams,
@@ -210,8 +210,8 @@ impl Platform for VisualTestPlatform {
         self.platform.path_for_auxiliary_executable(name)
     }
 
-    fn set_cursor_style(&self, style: CursorStyle) {
-        self.platform.set_cursor_style(style)
+    fn set_cursor(&self, cursor: CursorRequest) {
+        self.platform.set_cursor(cursor)
     }
 
     fn hide_cursor_until_mouse_moves(&self) {

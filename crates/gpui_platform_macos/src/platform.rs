@@ -1,7 +1,7 @@
 use crate::{
     AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacKeyboardMapper,
     MacWindow, events::key_to_menu_equivalent, main_thread_marker, ns_string,
-    pasteboard::Pasteboard, renderer, set_active_window_cursor_style,
+    pasteboard::Pasteboard, renderer, set_active_window_cursor,
     system_notifications::NotificationCommand,
 };
 use anyhow::{Context as _, anyhow};
@@ -12,8 +12,8 @@ use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem,
-    CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap, Menu, MenuItem,
-    OsMenu, OwnedMenu, PathPromptError, PathPromptOptions, Platform, PlatformDisplay,
+    CursorRequest, CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap, Menu,
+    MenuItem, OsMenu, OwnedMenu, PathPromptError, PathPromptOptions, Platform, PlatformDisplay,
     PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode,
     Result, SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
     WindowingRequest, popup::PopupNotSupportedError,
@@ -1246,11 +1246,12 @@ impl Platform for MacPlatform {
         }
     }
 
-    /// Match cursor style to one of the styles available
-    /// in macOS's [NSCursor](https://developer.apple.com/documentation/appkit/nscursor).
-    fn set_cursor_style(&self, style: CursorStyle) {
+    /// Shows the image of the cursor in the active window, or the
+    /// [NSCursor](https://developer.apple.com/documentation/appkit/nscursor) of its style.
+    fn set_cursor(&self, cursor: CursorRequest) {
+        // SAFETY: the platform runs on the main thread, where AppKit runs.
         unsafe {
-            set_active_window_cursor_style(style);
+            set_active_window_cursor(cursor);
         }
     }
 

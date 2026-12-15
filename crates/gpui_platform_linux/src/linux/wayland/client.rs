@@ -89,21 +89,20 @@ use super::{
 
 use crate::linux::{
     DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
-    capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
-    keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
-    open_uri_internal, pinch_delta, read_fd_with_timeout, reveal_path_internal,
+    capslock_from_xkb, get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
+    keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    pinch_delta, read_fd_with_timeout, reveal_path_internal,
     wayland::{
         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
-        cursor::Cursor,
+        image_cursor::{CursorBuffers, CursorDevice, CursorSurface, CursorTarget},
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
         tablet::{TabletContext, Tablets},
-        to_shape,
         window::WaylandWindow,
     },
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
+    AnyWindowHandle, Bounds, Capslock, CursorRequest, DevicePixels, ExternalDragPayload,
     FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
@@ -412,12 +411,14 @@ pub(crate) struct WaylandClientState {
     mouse_focused_window: Option<WaylandWindowStatePtr>,
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
     loop_handle: LoopHandle<'static, ()>,
-    cursor_style: Option<CursorStyle>,
+    /// The cursor of the windows. None until a window sets one.
+    requested_cursor: Option<CursorRequest>,
+    cursor_buffers: CursorBuffers,
+    cursor_surface: CursorSurface,
     cursor_hidden_window: Option<WaylandWindowStatePtr>,
     clipboard: Clipboard,
     data_offers: Vec<DataOffer<WlDataOffer>>,
     primary_data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
-    cursor: Cursor,
     startup_activation_token: Option<String>,
     /// The environment this connection was made in, without its activation token.
     graphical_environment: GraphicalEnvironment,
@@ -617,7 +618,8 @@ impl WaylandClientState {
             globals: &self.globals,
             windows: &self.windows,
             serial_tracker: &mut self.serial_tracker,
-            cursor_style: self.cursor_style.unwrap_or_default(),
+            cursor_buffers: &mut self.cursor_buffers,
+            cursor: self.requested_cursor.as_ref(),
         }
     }
 
@@ -932,35 +934,40 @@ impl WaylandClientState {
         if self.cursor_hidden_window.take().is_none() {
             return;
         }
-        let Some(style) = self.cursor_style else {
-            return;
-        };
         let serial = self.serial_tracker.get(SerialKind::MouseEnter);
-        if let Some(cursor_shape_device) = &self.cursor_shape_device {
-            cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
+        self.apply_cursor(serial.as_raw());
+    }
+
+    /// Shows `cursor` on the pointer and on the tablet tools.
+    fn set_cursor(&mut self, cursor: CursorRequest) {
+        self.tablets.set_cursor(&cursor, &mut self.cursor_buffers);
+        self.requested_cursor = Some(cursor);
+
+        // Don't clobber the invisible cursor; restore reads back from `requested_cursor`.
+        if self.cursor_hidden_window.is_some() {
             return;
         }
-        let Some(focused_window) = self.mouse_focused_window.clone() else {
-            log::warn!(
-                "wayland: no focused surface to restore cursor style {:?} after hide; cursor may stay invisible",
-                style
-            );
+        let serial = self.serial_tracker.get(SerialKind::MouseEnter);
+        self.apply_cursor(serial.as_raw());
+    }
+
+    /// Shows the current cursor on the pointer.
+    fn apply_cursor(&mut self, serial: u32) {
+        let Some(cursor) = &self.requested_cursor else {
             return;
         };
-        let Some(wl_pointer) = self.wl_pointer.clone() else {
-            log::warn!(
-                "wayland: no wl_pointer to restore cursor style {:?} after hide; cursor may stay invisible",
-                style
-            );
+        let Some(wl_pointer) = &self.wl_pointer else {
             return;
         };
-        let scale = focused_window.primary_output_scale();
-        self.cursor.set_icon(
-            &wl_pointer,
-            serial.as_raw(),
-            cursor_style_to_icon_names(style),
-            scale,
-        );
+        let window = self.mouse_focused_window.as_ref();
+        let target = CursorTarget {
+            device: CursorDevice::Pointer(wl_pointer),
+            shape_device: self.cursor_shape_device.as_ref(),
+            serial,
+            scale: &|| window.map_or(1, |window| window.primary_output_scale()),
+        };
+        self.cursor_surface
+            .show_cursor(cursor, &mut self.cursor_buffers, target);
     }
 }
 
@@ -1146,8 +1153,9 @@ impl WaylandConnection {
             .as_ref()
             .map(|primary_selection_manager| primary_selection_manager.get_device(&seat, &qh, ()));
 
-        let cursor = Cursor::new(&conn, &globals, 24);
         let tablets = Tablets::new(globals.tablet_manager.as_ref(), &seat, &qh);
+        let cursor_buffers = CursorBuffers::new(&conn, &globals, 24);
+        let cursor_surface = CursorSurface::new(&globals);
 
         let state = Rc::new(RefCell::new(WaylandClientState {
             serial_tracker: SerialTracker::new(),
@@ -1212,12 +1220,13 @@ impl WaylandConnection {
             keyboard_focused_window: None,
             loop_handle: handle.clone(),
             enter_token: None,
-            cursor_style: None,
+            requested_cursor: None,
+            cursor_buffers,
+            cursor_surface,
             cursor_hidden_window: None,
             clipboard: Clipboard::new(conn.clone(), handle.clone()),
             data_offers: Vec::new(),
             primary_data_offer: None,
-            cursor,
             startup_activation_token: activation_token,
             graphical_environment: GraphicalEnvironment {
                 activation_token: None,
@@ -1270,13 +1279,13 @@ impl WaylandConnection {
                     XDPEvent::CursorTheme(theme) => {
                         if let Some(client) = client.0.upgrade() {
                             let mut client = client.borrow_mut();
-                            client.cursor.set_theme(theme);
+                            client.cursor_buffers.theme.set_theme(theme);
                         }
                     }
                     XDPEvent::CursorSize(size) => {
                         if let Some(client) = client.0.upgrade() {
                             let mut client = client.borrow_mut();
-                            client.cursor.set_size(size);
+                            client.cursor_buffers.theme.set_size(size);
                         }
                     }
                     XDPEvent::TextScaleFactor(scale) => {
@@ -1462,10 +1471,11 @@ impl WaylandConnection {
         Ok(Box::new(window))
     }
 
-    pub(crate) fn set_cursor_style(&self, style: CursorStyle) {
+    pub(crate) fn set_cursor(&self, cursor: CursorRequest) {
         let mut state = self.0.borrow_mut();
 
-        let need_update = state.cursor_style != Some(style)
+        let same = state.requested_cursor.as_ref() == Some(&cursor);
+        let need_update = !same
             && (state.mouse_focused_window.is_none()
                 || state
                     .mouse_focused_window
@@ -1476,31 +1486,7 @@ impl WaylandConnection {
             return;
         }
 
-        state.cursor_style = Some(style);
-        state.tablets.set_cursor_style(style);
-
-        // Don't clobber the invisible cursor; restore reads back from `cursor_style`.
-        if state.cursor_hidden_window.is_some() {
-            return;
-        }
-
-        let serial = state.serial_tracker.get(SerialKind::MouseEnter);
-        if let Some(cursor_shape_device) = &state.cursor_shape_device {
-            cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
-        } else if let Some(focused_window) = &state.mouse_focused_window {
-            // cursor-shape-v1 isn't supported, set the cursor using a surface.
-            let wl_pointer = state
-                .wl_pointer
-                .clone()
-                .expect("window is focused by pointer");
-            let scale = focused_window.primary_output_scale();
-            state.cursor.set_icon(
-                &wl_pointer,
-                serial.as_raw(),
-                cursor_style_to_icon_names(style),
-                scale,
-            );
-        }
+        state.set_cursor(cursor);
     }
 
     pub(crate) fn hide_cursor_until_mouse_moves(&self) {
@@ -2504,7 +2490,7 @@ pub(super) fn linux_button_to_gpui(button: u32) -> Option<MouseButton> {
 impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
-        wl_pointer: &wl_pointer::WlPointer,
+        _: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
@@ -2531,19 +2517,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
 
                     state.enter_token = None;
                     state.restore_cursor_after_hide();
-                    if let Some(style) = state.cursor_style {
-                        if let Some(cursor_shape_device) = &state.cursor_shape_device {
-                            cursor_shape_device.set_shape(serial, to_shape(style));
-                        } else {
-                            let scale = window.primary_output_scale();
-                            state.cursor.set_icon(
-                                wl_pointer,
-                                serial,
-                                cursor_style_to_icon_names(style),
-                                scale,
-                            );
-                        }
-                    }
+                    state.apply_cursor(serial);
                     let modifiers = state.modifiers;
                     drop(state);
                     window.set_hovered(true);
@@ -2586,29 +2560,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
 
                 if let Some(window) = state.mouse_focused_window.clone() {
                     if window.is_blocked() {
-                        let default_style = CursorStyle::Arrow;
-                        if state.cursor_style != Some(default_style) {
-                            let serial = state.serial_tracker.get(SerialKind::MouseEnter);
-                            state.cursor_style = Some(default_style);
-                            state.tablets.set_cursor_style(default_style);
-
-                            if let Some(cursor_shape_device) = &state.cursor_shape_device {
-                                cursor_shape_device
-                                    .set_shape(serial.as_raw(), to_shape(default_style));
-                            } else {
-                                // cursor-shape-v1 isn't supported, set the cursor using a surface.
-                                let wl_pointer = state
-                                    .wl_pointer
-                                    .clone()
-                                    .expect("window is focused by pointer");
-                                let scale = window.primary_output_scale();
-                                state.cursor.set_icon(
-                                    &wl_pointer,
-                                    serial.as_raw(),
-                                    cursor_style_to_icon_names(default_style),
-                                    scale,
-                                );
-                            }
+                        let default_cursor = CursorRequest::default();
+                        if state.requested_cursor.as_ref() != Some(&default_cursor) {
+                            state.set_cursor(default_cursor);
                         }
                     }
                     if state

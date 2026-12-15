@@ -14,13 +14,13 @@
 
 use super::{
     ClickState, WaylandClientStatePtr,
+    image_cursor::{CursorBuffers, CursorDevice, CursorSurface, CursorTarget},
     serial::{SerialKind, SerialTracker},
-    to_shape,
     window::WaylandWindowStatePtr,
 };
 use crate::linux::Globals;
 use gpui::{
-    CursorStyle, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    CursorRequest, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
     PenEvent, Pixels, PlatformInput, Point, point, px,
 };
 use gpui_util::collections::FxHashMap;
@@ -54,7 +54,10 @@ pub(super) struct TabletContext<'a> {
     pub globals: &'a Globals,
     pub windows: &'a FxHashMap<ObjectId, WaylandWindowStatePtr>,
     pub serial_tracker: &'a mut SerialTracker,
-    pub cursor_style: CursorStyle,
+    pub cursor_buffers: &'a mut CursorBuffers,
+
+    /// The cursor of the windows. None until a window sets one.
+    pub cursor: Option<&'a CursorRequest>,
 }
 
 /// The tablet seat of the client and its devices.
@@ -135,10 +138,10 @@ impl Tablets {
         }
     }
 
-    /// Shows `style` as the cursor of each tool near a window.
-    pub(crate) fn set_cursor_style(&self, style: CursorStyle) {
+    /// Shows `cursor` as the cursor of each tool near a window.
+    pub(crate) fn set_cursor(&self, cursor: &CursorRequest, buffers: &mut CursorBuffers) {
         for tool in self.tools.values() {
-            tool.set_cursor_style(style);
+            tool.set_cursor(cursor, buffers);
         }
     }
 }
@@ -181,6 +184,9 @@ impl PadGroup {
 struct TabletTool {
     tool: ZwpTabletToolV2,
     cursor_shape_device: Option<WpCursorShapeDeviceV1>,
+
+    /// A surface takes the cursor role of one device only.
+    cursor_surface: CursorSurface,
     window: Option<WaylandWindowStatePtr>,
 
     /// The serial of the last `proximity_in`. The cursor requests need it.
@@ -199,6 +205,7 @@ impl TabletTool {
                 .cursor_shape_manager
                 .as_ref()
                 .map(|manager| manager.get_tablet_tool_v2(&tool, qh, ())),
+            cursor_surface: CursorSurface::new(globals),
             tool,
             window: None,
             enter_serial: 0,
@@ -206,12 +213,17 @@ impl TabletTool {
         }
     }
 
-    fn set_cursor_style(&self, style: CursorStyle) {
-        if self.window.is_some()
-            && let Some(device) = &self.cursor_shape_device
-        {
-            device.set_shape(self.enter_serial, to_shape(style));
-        }
+    fn set_cursor(&self, cursor: &CursorRequest, buffers: &mut CursorBuffers) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        let target = CursorTarget {
+            device: CursorDevice::TabletTool(&self.tool),
+            shape_device: self.cursor_shape_device.as_ref(),
+            serial: self.enter_serial,
+            scale: &|| window.primary_output_scale(),
+        };
+        self.cursor_surface.show_cursor(cursor, buffers, target);
     }
 
     /// Ends the proximity of the tool and destroys it. The compositor sends no
@@ -505,7 +517,8 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandClientStatePtr {
                 entry.window = Some(window);
                 entry.enter_serial = serial;
                 pending.proximity_in = true;
-                entry.set_cursor_style(context.cursor_style);
+                let cursor = context.cursor.cloned().unwrap_or_default();
+                entry.set_cursor(&cursor, context.cursor_buffers);
                 None
             }
             zwp_tablet_tool_v2::Event::ProximityOut => {

@@ -10,11 +10,11 @@ use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardEntry, ClipboardItem,
-    ClipboardReadError, ClipboardString, CursorStyle, DummyKeyboardMapper, ForegroundExecutor,
-    GestureTuning, Image, ImageFormat, Keymap, Menu, MenuItem, PathPromptError, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance,
-    WindowKind, WindowParams, popup::PopupNotSupportedError,
+    ClipboardReadError, ClipboardString, CursorRequest, CursorStyle, DummyKeyboardMapper,
+    ForegroundExecutor, GestureTuning, Image, ImageFormat, Keymap, Menu, MenuItem, PathPromptError,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState,
+    WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -589,8 +589,8 @@ impl Platform for WebPlatform {
         ))
     }
 
-    fn set_cursor_style(&self, style: CursorStyle) {
-        let css_cursor = match style {
+    fn set_cursor(&self, cursor: CursorRequest) {
+        let css_cursor = match cursor.style {
             CursorStyle::Arrow => "default",
             CursorStyle::IBeam => "text",
             CursorStyle::Crosshair => "crosshair",
