@@ -36,6 +36,11 @@ const NUMPAD_ENTER_KEY: u32 = 0x03;
 const TAB_KEY: u32 = 0x09;
 const SHIFT_TAB_KEY: u32 = 0x19;
 
+/// The virtual key code of the menu key of a PC keyboard,
+/// `kVK_ContextualMenu` of the Carbon `Events.h`. Its characters name no
+/// key, so its code tells it.
+const CONTEXTUAL_MENU_KEY_CODE: CGKeyCode = 0x6e;
+
 // Menu key equivalents use different character values than the ones NSEvent
 // reports for the same physical keys.
 //
@@ -358,12 +363,16 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
     let alt = modifiers.contains(NSEventModifierFlags::Option);
     let mut shift = modifiers.contains(NSEventModifierFlags::Shift);
     let command = modifiers.contains(NSEventModifierFlags::Command);
+    // AppKit sets the function flag on the menu key too.
+    let is_menu_key = native_event.keyCode() == CONTEXTUAL_MENU_KEY_CODE;
     let function = modifiers.contains(NSEventModifierFlags::Function)
+        && !is_menu_key
         && first_char
             .is_none_or(|ch| !(NSUpArrowFunctionKey..=NSModeSwitchFunctionKey).contains(&ch));
 
     #[allow(non_upper_case_globals)]
     let key = match first_char {
+        _ if is_menu_key => "menu".to_string(),
         Some(SPACE_KEY) => {
             key_char = Some(" ".to_string());
             "space".to_string()
@@ -576,4 +585,23 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
         let _: () = msg_send![keyboard, release];
     }
     String::from_utf16(&buffer[..buffer_size]).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_core_graphics::{CGEvent, CGEventFlags};
+
+    #[test]
+    fn the_menu_key_of_a_pc_keyboard_is_named_menu() {
+        for flags in [CGEventFlags::empty(), CGEventFlags::MaskSecondaryFn] {
+            let cg_event = CGEvent::new_keyboard_event(None, CONTEXTUAL_MENU_KEY_CODE, true)
+                .expect("Core Graphics makes a keyboard event");
+            CGEvent::set_flags(Some(&cg_event), flags);
+            let event = NSEvent::eventWithCGEvent(&cg_event).expect("AppKit wraps the event");
+            let keystroke = parse_keystroke(&event);
+            assert_eq!(keystroke.key, "menu", "{flags:?}");
+            assert!(!keystroke.modifiers.modified(), "{flags:?}");
+        }
+    }
 }
