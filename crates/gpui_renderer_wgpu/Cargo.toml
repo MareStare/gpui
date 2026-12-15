@@ -60,6 +60,7 @@ gpui = { path = "../../crates/gpui", default-features = false , package = "gpui"
 image.workspace = true
 # Validate shaders with the same Naga version that wgpu uses at runtime.
 naga = { version = "31.0.1", features = ["wgsl-in"] }
+unicode-script.workspace = true
 
 [[bench]]
 name = "layout_line"

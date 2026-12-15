@@ -3,6 +3,8 @@ mod font_features;
 mod line;
 mod line_layout;
 mod line_wrapper;
+#[cfg(any(test, feature = "test-support"))]
+pub mod variable_font_conformance;
 
 pub use font_fallbacks::*;
 pub use font_features::*;
@@ -352,6 +354,19 @@ impl TextSystem {
     ///
     /// Panics if the font and none of the fallbacks can be resolved.
     pub fn resolve_font(&self, font: &Font) -> FontId {
+        // The platform text systems match a whole weight, so that near weights draw the same
+        // face on each platform, and the cache holds one entry for each whole weight.
+        let weight = FontWeight(f32::from(font.weight.whole()));
+        let whole;
+        let font = if weight == font.weight {
+            font
+        } else {
+            whole = Font {
+                weight,
+                ..font.clone()
+            };
+            &whole
+        };
         if let Some(CachedFont::Direct(font_id) | CachedFont::Fallback(font_id)) =
             self.font_ids_by_font.read().get(font)
         {
@@ -577,6 +592,9 @@ impl TextSystem {
 
     fn resolve_font_uncached(&self, font: &Font) -> FontId {
         let mut font_error = None;
+        // One lock scope covers the lookups and the inserts. When fonts are
+        // added at the same time, the cache clear removes all of the inserts
+        // or none of them.
         let font_id = {
             let mut font_ids = self.font_ids_by_font.upgradable_read();
             if let Some(CachedFont::Direct(font_id) | CachedFont::Fallback(font_id)) =
@@ -677,6 +695,17 @@ impl WindowTextSystem {
 
     /// See [`TextSystem::resolve_font`].
     pub fn resolve_font(&self, font: &Font) -> FontId {
+        let weight = FontWeight(f32::from(font.weight.whole()));
+        let whole;
+        let font = if weight == font.weight {
+            font
+        } else {
+            whole = Font {
+                weight,
+                ..font.clone()
+            };
+            &whole
+        };
         let generation = self.font_generation();
         {
             let mut cache = self.font_cache.borrow_mut();
@@ -1125,7 +1154,7 @@ impl Default for FontWeight {
 
 impl Hash for FontWeight {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u32(u32::from_be_bytes(self.0.to_be_bytes()));
+        state.write_u32(canonical_float_bits(self.0));
     }
 }
 
@@ -1163,6 +1192,19 @@ impl FontWeight {
         Self::EXTRA_BOLD,
         Self::BLACK,
     ];
+
+    /// This weight rounded to whole units. A weight out of the range of `u16` gives the
+    /// nearest end of the range, and NaN gives 0.
+    pub fn whole(self) -> u16 {
+        self.0.round() as u16
+    }
+
+    /// The weight of a weight axis from `min` to `max` nearest to this weight, in whole
+    /// units. A malformed axis with `min` above `max` gives `max`.
+    pub fn nearest_on_axis(self, min: f32, max: f32) -> u16 {
+        // `f32::clamp` panics when `min` is above `max`.
+        FontWeight(self.0.max(min).min(max)).whole()
+    }
 }
 
 impl schemars::JsonSchema for FontWeight {
@@ -1453,8 +1495,29 @@ pub(crate) mod font_resolution_tests {
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
         assert_eq!(text_system.get_font_for_id(FontId(42)), Some(font("Arial")));
 
+        let fractional = Font {
+            weight: FontWeight(700.4),
+            ..requested.clone()
+        };
+        let entries = text_system.font_ids_by_font.read().len();
+        assert_eq!(text_system.resolve_font(&fractional), FontId(42));
+        assert_eq!(text_system.font_ids_by_font.read().len(), entries);
+        assert_eq!(text_system.get_font_for_id(FontId(42)), Some(font("Arial")));
+
+        let zero = |weight| Font {
+            weight: FontWeight(weight),
+            ..font("Zero")
+        };
+        text_system
+            .font_ids_by_font
+            .write()
+            .insert(zero(0.0), CachedFont::Direct(FontId(7)));
+        assert_eq!(text_system.resolve_font(&zero(-0.0)), FontId(7));
+        assert_eq!(text_system.resolve_font(&zero(f32::NAN)), FontId(7));
+
         text_system.fallback_font_stack.clear();
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
+        assert_eq!(text_system.resolve_font(&fractional), FontId(42));
     }
 
     pub(crate) struct CountingTextSystem {
@@ -1579,6 +1642,23 @@ pub(crate) mod font_resolution_tests {
             1000 + overflow_font.0 as u32
         );
         assert_eq!(platform.font_metrics_calls.load(Ordering::SeqCst), 3);
+
+        // The fonts at the weights that round to the same whole weight take one entry.
+        let entries = || {
+            window_text_system
+                .font_cache
+                .borrow()
+                .font_ids_by_font
+                .len()
+        };
+        let before = entries();
+        for weight in [400.3, 399.6] {
+            window_text_system.resolve_font(&Font {
+                weight: FontWeight(weight),
+                ..target_font.clone()
+            });
+        }
+        assert_eq!(entries(), before);
     }
 }
 

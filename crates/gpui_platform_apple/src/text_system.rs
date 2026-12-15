@@ -54,7 +54,10 @@ use {
     std::sync::OnceLock,
 };
 
-use crate::open_type::apply_features_and_fallbacks;
+use crate::open_type::{apply_font_attributes, has_default_optical_size, with_weight};
+use weight::{drawn_weight, weight_variation};
+
+mod weight;
 
 #[allow(non_upper_case_globals)]
 const kCGImageAlphaOnly: u32 = 7;
@@ -76,13 +79,36 @@ struct TabParagraphStyle(CFType);
 unsafe impl Send for TabParagraphStyle {}
 unsafe impl Sync for TabParagraphStyle {}
 
+/// A face, the weight that it draws, and whether it draws the default of its
+/// optical size axis at each size. A face from a cascade list draws the
+/// optical size of its font size, so it gets a font of its own.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FaceKey {
+    postscript_name: String,
+    weight: Option<u16>,
+    default_optical_size: bool,
+}
+
+impl FaceKey {
+    fn new(font: &CTFont) -> Self {
+        Self {
+            postscript_name: font.postscript_name(),
+            weight: drawn_weight(font),
+            default_optical_size: has_default_optical_size(font),
+        }
+    }
+}
+
 struct AppleTextSystemState {
     memory_source: MemSource,
     system_source: SystemSource,
     fonts: Vec<FontKitFont>,
     font_selections: FxHashMap<Font, FontId>,
-    font_ids_by_postscript_name: FxHashMap<String, FontId>,
+    font_ids_by_face: FxHashMap<FaceKey, FontId>,
     font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
+    /// The font that draws a variable face at a weight other than its own,
+    /// by the `FontId` of the face and the weight.
+    font_ids_by_weight: FxHashMap<(FontId, u16), FontId>,
     has_color_glyphs: Vec<bool>,
     tab_paragraph_styles: FxHashMap<(FontId, Pixels), TabParagraphStyle>,
     /// CoreText rebuilds its glyph advance cache for every new `CTFont`, so `layout_line`
@@ -101,8 +127,9 @@ impl AppleTextSystem {
             system_source: SystemSource::new(),
             fonts: Vec::new(),
             font_selections: FxHashMap::default(),
-            font_ids_by_postscript_name: FxHashMap::default(),
+            font_ids_by_face: FxHashMap::default(),
             font_ids_by_font_key: FxHashMap::default(),
+            font_ids_by_weight: FxHashMap::default(),
             has_color_glyphs: Vec::new(),
             tab_paragraph_styles: FxHashMap::default(),
             sized_fonts: FxHashMap::default(),
@@ -166,30 +193,16 @@ impl PlatformTextSystem for AppleTextSystem {
                 font_features: font.features.clone(),
                 font_fallbacks: font.fallbacks.clone(),
             };
-            let candidates = if let Some(font_ids) = lock.font_ids_by_font_key.get(&font_key) {
-                font_ids.as_slice()
-            } else {
-                let font_ids =
-                    lock.load_family(&font.family, &font.features, font.fallbacks.as_ref())?;
-                lock.font_ids_by_font_key.insert(font_key.clone(), font_ids);
-                lock.font_ids_by_font_key[&font_key].as_ref()
+            let candidates = match lock.font_ids_by_font_key.get(&font_key) {
+                Some(font_ids) => font_ids.clone(),
+                None => {
+                    let font_ids =
+                        lock.load_family(&font.family, &font.features, font.fallbacks.as_ref())?;
+                    lock.font_ids_by_font_key.insert(font_key, font_ids.clone());
+                    font_ids
+                }
             };
-
-            let candidate_properties = candidates
-                .iter()
-                .map(|font_id| lock.fonts[font_id.0].properties())
-                .collect::<SmallVec<[_; 4]>>();
-
-            let ix = font_kit::matching::find_best_match(
-                &candidate_properties,
-                &font_kit::properties::Properties {
-                    style: fontkit_style(font.style),
-                    weight: fontkit_weight(font.weight),
-                    stretch: Default::default(),
-                },
-            )?;
-
-            let font_id = candidates[ix];
+            let font_id = lock.best_match(&candidates, font)?;
             lock.font_selections.insert(font.clone(), font_id);
             Ok(font_id)
         }
@@ -307,14 +320,16 @@ impl AppleTextSystemState {
 
         let mut font_ids = SmallVec::new();
         let mut postscript_names_seen = FxHashSet::default();
-        let family = self
-            .memory_source
-            .select_family_by_name(name)
-            .or_else(|_| self.system_source.select_family_by_name(name))?;
+        // A font that the app adds draws the same on each platform. A system
+        // font keeps the optical sizes of the platform.
+        let (family, is_added) = match self.memory_source.select_family_by_name(name) {
+            Ok(family) => (family, true),
+            Err(_) => (self.system_source.select_family_by_name(name)?, false),
+        };
         for font in family.fonts() {
             let mut font = font.load()?;
 
-            apply_features_and_fallbacks(&mut font, features, fallbacks)?;
+            apply_font_attributes(&mut font, features, fallbacks, is_added);
             // This block contains a precautionary fix to guard against loading fonts
             // that might cause panics due to `.unwrap()`s up the chain.
             {
@@ -383,7 +398,7 @@ impl AppleTextSystemState {
             // Dedup is scoped to this single `load_family` call (issue #55472).
             // The same family can be reloaded later under a different `FontKey`
             // (different features/fallbacks); a global check against
-            // `font_ids_by_postscript_name` would skip every already-registered
+            // `font_ids_by_face` would skip every already-registered
             // font and leave the second call's `font_ids` empty.
             if !postscript_names_seen.insert(postscript_name.clone()) {
                 log::warn!(
@@ -395,14 +410,23 @@ impl AppleTextSystemState {
                 );
                 continue;
             }
-            let font_id = FontId(self.fonts.len());
-            font_ids.push(font_id);
-            self.font_ids_by_postscript_name
-                .insert(postscript_name, font_id);
-            self.has_color_glyphs.push(has_color_glyphs(&font));
-            self.fonts.push(font);
+            font_ids.push(self.push_font(font));
         }
         Ok(font_ids)
+    }
+
+    fn push_font(&mut self, font: FontKitFont) -> FontId {
+        let key = FaceKey::new(&font.native_font());
+        self.push_font_as(font, key)
+    }
+
+    /// Adds `font` as the font that draws the face of `key`.
+    fn push_font_as(&mut self, font: FontKitFont, key: FaceKey) -> FontId {
+        let font_id = FontId(self.fonts.len());
+        self.font_ids_by_face.insert(key, font_id);
+        self.has_color_glyphs.push(has_color_glyphs(&font));
+        self.fonts.push(font);
+        font_id
     }
 
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
@@ -416,19 +440,23 @@ impl AppleTextSystemState {
     }
 
     fn id_for_native_font(&mut self, requested_font: CTFont) -> FontId {
-        let postscript_name = requested_font.postscript_name();
-        if let Some(font_id) = self.font_ids_by_postscript_name.get(&postscript_name) {
-            *font_id
-        } else {
-            let font_id = FontId(self.fonts.len());
-            self.font_ids_by_postscript_name
-                .insert(postscript_name, font_id);
-            let font =
-                font_kit::font::Font::from_core_graphics_font(requested_font.copy_to_CGFont());
-            self.has_color_glyphs.push(has_color_glyphs(&font));
-            self.fonts.push(font);
-            font_id
+        let key = FaceKey::new(&requested_font);
+        if let Some(font_id) = self.font_ids_by_face.get(&key) {
+            return *font_id;
         }
+        let mut font =
+            font_kit::font::Font::from_core_graphics_font(requested_font.copy_to_CGFont());
+        // A copy of the font through `CGFont` loses the variation and the
+        // optical size attribute.
+        if let Some(weight) = weight_variation(&requested_font) {
+            font = with_weight(&font, FontWeight(weight).whole(), None);
+        }
+        if key.default_optical_size {
+            apply_font_attributes(&mut font, &FontFeatures::default(), None, true);
+        }
+        // The copy may report other values than the requested font, so it
+        // draws only the face of the request.
+        self.push_font_as(font, key)
     }
 
     fn is_emoji(&self, font_id: FontId) -> bool {
@@ -569,6 +597,9 @@ impl AppleTextSystemState {
         let mut string = CFMutableAttributedString::new();
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
+        // The font set on the text of each run. A glyph run that Core Text
+        // draws with one of them takes the `FontId` of its run.
+        let mut fonts_of_runs = SmallVec::<[(CTFont, FontId); 4]>::with_capacity(font_runs.len());
 
         {
             let mut text = text;
@@ -601,13 +632,11 @@ impl AppleTextSystemState {
                 } else {
                     font_size
                 };
+                let sized_font = self.sized_font(run.font_id, font_size);
                 unsafe {
-                    string.set_attribute(
-                        cf_range,
-                        kCTFontAttributeName,
-                        &self.sized_font(run.font_id, font_size),
-                    );
+                    string.set_attribute(cf_range, kCTFontAttributeName, &sized_font);
                 }
+                fonts_of_runs.push((sized_font, run.font_id));
                 if length > 0 {
                     break_ligature = !break_ligature;
                 }
@@ -673,7 +702,13 @@ impl AppleTextSystemState {
                     .downcast::<CTFont>()
                     .unwrap()
             };
-            let font_id = self.id_for_native_font(font);
+            let font_of_run = fonts_of_runs
+                .iter()
+                .find(|(set_font, _)| set_font.as_concrete_TypeRef() == font.as_concrete_TypeRef());
+            let font_id = match font_of_run {
+                Some(&(_, font_id)) => font_id,
+                None => self.id_for_native_font(font),
+            };
 
             let glyphs = match runs.last_mut() {
                 Some(run) if run.font_id == font_id => &mut run.glyphs,
@@ -918,6 +953,18 @@ mod tests {
         );
         assert_eq!(layout.len, 6);
         assert!(!layout.runs.is_empty());
+
+        // Both fonts draw one face. The runs of each font report that font.
+        let font_ids_of_runs = |font_id| {
+            fonts
+                .layout_line("office", px(16.), &[FontRun { font_id, len: 6 }])
+                .runs
+                .iter()
+                .map(|run| run.font_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(font_ids_of_runs(original_id), [original_id]);
+        assert_eq!(font_ids_of_runs(configured_id), [configured_id]);
     }
 
     #[test]

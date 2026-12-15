@@ -2,9 +2,10 @@ use core_foundation::{
     array::{
         CFArray, CFArrayAppendValue, CFArrayCreateMutable, CFMutableArrayRef, kCFTypeArrayCallBacks,
     },
-    base::{CFRelease, TCFType, kCFAllocatorDefault},
+    base::{CFRelease, CFType, TCFType, kCFAllocatorDefault},
     dictionary::{
-        CFDictionaryCreate, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks,
+        CFDictionary, CFDictionaryCreate, kCFTypeDictionaryKeyCallBacks,
+        kCFTypeDictionaryValueCallBacks,
     },
     number::CFNumber,
     string::CFString,
@@ -18,50 +19,129 @@ use core_text::{
     font::{CTFont, cascade_list_for_languages},
     font_descriptor::{
         CTFontDescriptor, CTFontDescriptorCreateWithAttributes, kCTFontCascadeListAttribute,
-        kCTFontFeatureSettingsAttribute,
+        kCTFontFeatureSettingsAttribute, kCTFontVariationAttribute,
     },
 };
 use font_kit::font::Font as FontKitFont;
 use gpui::{FontFallbacks, FontFeatures};
-use objc2_core_text::{kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue};
+use objc2_core_text::{
+    kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue, kCTFontOpticalSizeAttribute,
+};
 
-pub fn apply_features_and_fallbacks(
+/// The value of the optical size attribute that makes a font draw the
+/// default of its optical size axis at each size.
+const DEFAULT_OPTICAL_SIZE: &str = "none";
+
+/// Applies the features and the fallbacks to the font. With
+/// `default_optical_size`, the font draws at the default of its optical size
+/// axis at each size. Core Text otherwise sets the optical size to the font
+/// size, and the text systems of the other platforms do not.
+pub fn apply_font_attributes(
     font: &mut FontKitFont,
     features: &FontFeatures,
     fallbacks: Option<&FontFallbacks>,
-) -> anyhow::Result<()> {
+    default_optical_size: bool,
+) {
+    // SAFETY: Each key is a constant of Core Text. Each array is a new array
+    // that its wrapper takes ownership of.
+    let mut attributes = unsafe {
+        vec![(
+            CFString::wrap_under_get_rule(kCTFontFeatureSettingsAttribute),
+            CFArray::<CFType>::wrap_under_create_rule(generate_feature_array(features)).as_CFType(),
+        )]
+    };
+    if default_optical_size {
+        // SAFETY: The key is a constant of Core Text.
+        attributes.push(unsafe {
+            (
+                CFString::wrap_under_get_rule(
+                    std::ptr::from_ref(kCTFontOpticalSizeAttribute).cast(),
+                ),
+                CFString::from_static_string(DEFAULT_OPTICAL_SIZE).as_CFType(),
+            )
+        });
+    }
+    attributes.extend(fallbacks.and_then(|fallbacks| fallback_attribute(fallbacks, font)));
+    let attributes = CFDictionary::from_CFType_pairs(&attributes);
+    let descriptor = core_text::font_descriptor::new_from_attributes(&attributes);
+    *font = copy_with_descriptor(font, &descriptor);
+}
+
+/// The 'wght' tag as a number, which keys the weight axis in Core Text.
+pub(crate) const WEIGHT_AXIS: i64 = 0x7767_6874;
+
+/// The attribute that makes a font fall back to `fallbacks`, then to the fallbacks of the
+/// system. Each fallback matches at the weight and the slant of `font`.
+fn fallback_attribute(fallbacks: &FontFallbacks, font: &FontKitFont) -> Option<(CFString, CFType)> {
+    if fallbacks.fallback_list().is_empty() {
+        return None;
+    }
+    // SAFETY: The key is a constant of Core Text. The array is a new array that its wrapper
+    // takes ownership of.
+    Some(unsafe {
+        (
+            CFString::wrap_under_get_rule(kCTFontCascadeListAttribute),
+            CFArray::<CFType>::wrap_under_create_rule(generate_fallback_array(fallbacks, font))
+                .as_CFType(),
+        )
+    })
+}
+
+/// A copy of a variable font at `weight` on its weight axis. The `fallbacks` of the copy
+/// match at that weight.
+pub(crate) fn with_weight(
+    font: &FontKitFont,
+    weight: u16,
+    fallbacks: Option<&FontFallbacks>,
+) -> FontKitFont {
+    let variation = CFDictionary::from_CFType_pairs(&[(
+        CFNumber::from(WEIGHT_AXIS),
+        CFNumber::from(i32::from(weight)),
+    )]);
+    // SAFETY: The key is a constant of Core Text.
+    let key = unsafe { CFString::wrap_under_get_rule(kCTFontVariationAttribute) };
+    let attributes = CFDictionary::from_CFType_pairs(&[(key, variation.as_CFType())]);
+    let descriptor = core_text::font_descriptor::new_from_attributes(&attributes);
+    let copy = copy_with_descriptor(font, &descriptor);
+    // The fallbacks of `font` match at the weight of `font`. They match at the weight of the
+    // copy only once the copy has its variation.
+    match fallbacks.and_then(|fallbacks| fallback_attribute(fallbacks, &copy)) {
+        Some(attribute) => {
+            let attributes = CFDictionary::from_CFType_pairs(&[attribute]);
+            let descriptor = core_text::font_descriptor::new_from_attributes(&attributes);
+            copy_with_descriptor(&copy, &descriptor)
+        }
+        None => copy,
+    }
+}
+
+/// Whether the font draws the default of its optical size axis at each size.
+pub(crate) fn has_default_optical_size(font: &CTFont) -> bool {
+    // SAFETY: The key is a constant of Core Text.
+    let value = unsafe { objc2_font(font).attribute(kCTFontOpticalSizeAttribute) };
+    let default: &objc2_core_foundation::CFString =
+        objc2_foundation::ns_string!(DEFAULT_OPTICAL_SIZE).as_ref();
+    value
+        .as_deref()
+        .and_then(|value| value.downcast_ref::<objc2_core_foundation::CFString>())
+        .is_some_and(|value| value == default)
+}
+
+/// The same Core Text font, with the API of objc2.
+pub(crate) fn objc2_font(font: &CTFont) -> &objc2_core_text::CTFont {
+    // SAFETY: Both types wrap a `CTFontRef`. The borrow keeps the font alive.
+    unsafe { &*font.as_concrete_TypeRef().cast() }
+}
+
+/// A copy of the font with the attributes of the descriptor added. The copy
+/// merges its variation and its features with those of the font.
+fn copy_with_descriptor(font: &FontKitFont, descriptor: &CTFontDescriptor) -> FontKitFont {
     unsafe {
-        let mut keys = vec![kCTFontFeatureSettingsAttribute];
-        let mut values = vec![generate_feature_array(features)];
-        if let Some(fallbacks) = fallbacks
-            && !fallbacks.fallback_list().is_empty()
-        {
-            keys.push(kCTFontCascadeListAttribute);
-            values.push(generate_fallback_array(fallbacks, font));
-        }
-        let attrs = CFDictionaryCreate(
-            kCFAllocatorDefault,
-            keys.as_ptr() as _,
-            values.as_ptr() as _,
-            keys.len() as isize,
-            &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks,
-        );
-
-        for value in &values {
-            CFRelease(*value as _);
-        }
-
-        let new_descriptor = CTFontDescriptorCreateWithAttributes(attrs);
-        CFRelease(attrs as _);
-        let new_descriptor = CTFontDescriptor::wrap_under_create_rule(new_descriptor);
         // font-kit uses the older core-text wrappers. Borrow the same CF objects
         // for the generated API, then transfer its create-rule ownership back.
         let native_font = font.native_font();
-        let generated_font = &*native_font
-            .as_concrete_TypeRef()
-            .cast::<objc2_core_text::CTFont>();
-        let descriptor = &*new_descriptor
+        let generated_font = objc2_font(&native_font);
+        let descriptor = &*descriptor
             .as_concrete_TypeRef()
             .cast::<objc2_core_text::CTFontDescriptor>();
         let new_font = generated_font.copy_with_attributes(0.0, std::ptr::null(), Some(descriptor));
@@ -70,9 +150,7 @@ pub fn apply_features_and_fallbacks(
                 .as_ptr()
                 .cast(),
         );
-        *font = font_kit::font::Font::from_native_font(&new_font);
-
-        Ok(())
+        font_kit::font::Font::from_native_font(&new_font)
     }
 }
 
@@ -102,7 +180,7 @@ fn generate_feature_array(features: &FontFeatures) -> CFMutableArrayRef {
     }
 }
 
-fn generate_fallback_array(fallbacks: &FontFallbacks, font: &mut FontKitFont) -> CFMutableArrayRef {
+fn generate_fallback_array(fallbacks: &FontFallbacks, font: &FontKitFont) -> CFMutableArrayRef {
     unsafe {
         let symbolic_traits = font.native_font().symbolic_traits();
         let all_traits = font.native_font().all_traits();
