@@ -3,6 +3,7 @@ mod clipboard;
 mod cursor;
 mod display;
 mod image_cursor;
+mod pointer_lock;
 mod popup;
 mod serial;
 mod tablet;

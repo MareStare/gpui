@@ -131,6 +131,7 @@ xim = { features = [
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
 gpui = { path = "../../crates/gpui", default-features = false , package = "gpui", features = ["test-support"] }
+x11rb = { version = "0.13.1", features = ["xtest"] }
 
 [package.metadata.cargo-shear]
 ignored = ["scap"]

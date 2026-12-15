@@ -56,6 +56,7 @@ pub(crate) struct Callbacks {
     active_status_change: Option<Box<dyn FnMut(bool)>>,
     visibility_change: Option<Box<dyn FnMut(WindowVisibility)>>,
     hover_status_change: Option<Box<dyn FnMut(bool)>>,
+    pointer_unlock: Option<Box<dyn FnMut()>>,
     resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved: Option<Box<dyn FnMut()>>,
     display_changed: Option<Box<dyn FnMut()>>,
@@ -554,6 +555,11 @@ pub struct WaylandWindowStatePtr {
     callbacks: Rc<RefCell<Callbacks>>,
     frame_loop: Rc<Cell<FrameLoop>>,
     frame_ping: Ping,
+
+    /// The last position of the mouse or a tablet tool on the window. While the pointer is
+    /// locked, the relative motion of the mouse and the motion of a tool move it from the
+    /// point of the lock.
+    pointer: Rc<Cell<Option<Point<Pixels>>>>,
 }
 
 impl WaylandWindowState {
@@ -896,6 +902,7 @@ impl WaylandWindow {
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
             frame_ping,
+            pointer: Rc::default(),
         });
 
         // Kick things off
@@ -1666,6 +1673,14 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    pub fn pointer_unlocked(&self) {
+        let callback = self.callbacks.borrow_mut().pointer_unlock.take();
+        if let Some(mut fun) = callback {
+            fun();
+            self.callbacks.borrow_mut().pointer_unlock = Some(fun);
+        }
+    }
+
     fn report_display_changed(&self) {
         let callback = self.callbacks.borrow_mut().display_changed.take();
         if let Some(mut callback) = callback {
@@ -1717,6 +1732,14 @@ impl WaylandWindowStatePtr {
 
     pub fn primary_output_scale(&self) -> i32 {
         self.state.borrow_mut().primary_output_scale()
+    }
+
+    pub fn pointer_position(&self) -> Option<Point<Pixels>> {
+        self.pointer.get()
+    }
+
+    pub fn set_pointer_position(&self, position: Option<Point<Pixels>>) {
+        self.pointer.set(position);
     }
 }
 
@@ -1880,12 +1903,12 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        self.borrow()
-            .client
-            .get_client()
-            .borrow()
-            .mouse_location
-            .unwrap_or_default()
+        self.0.pointer_position().unwrap_or_default()
+    }
+
+    fn set_pointer_lock(&self, at: Option<Point<Pixels>>) -> bool {
+        let client = self.borrow().client.clone();
+        client.set_pointer_lock(&self.0, at)
     }
 
     fn modifiers(&self) -> Modifiers {
@@ -2050,6 +2073,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn on_moved(&self, callback: Box<dyn FnMut()>) {
         self.0.callbacks.borrow_mut().moved = Some(callback);
+    }
+
+    fn on_pointer_unlock(&self, callback: Box<dyn FnMut()>) {
+        self.0.callbacks.borrow_mut().pointer_unlock = Some(callback);
     }
 
     fn on_display_changed(&self, callback: Box<dyn FnMut()>) {

@@ -16,17 +16,17 @@ use crate::{
     IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
     LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
     MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash,
-    PenEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render,
-    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
-    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
-    SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
-    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
-    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
-    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point,
-    prelude::*, px, rems, size, transparent_black,
+    PenEvent, PinchEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority, PromptButton,
+    PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams,
+    Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
+    ScaledPixels, Scene, ScrollEvent, Shadow, SharedString, Size, SpriteAnimation,
+    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
+    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
+    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
+    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1128,9 +1128,9 @@ pub(crate) struct Frame {
     named_elements: Vec<NamedElement>,
     #[cfg(any(test, gpui_element_names))]
     painted_texts: painted_texts::PaintedTexts,
+    /// The pointer captures and locks that this frame declares.
+    pointer_requests: Vec<PointerRequest>,
     /// Each quad as its element painted it, before the scene splits it.
-    /// The hitboxes that capture the pointer in this frame. The last one wins.
-    pointer_captures: Vec<HitboxId>,
     #[cfg(any(test, feature = "test-support"))]
     painted_quads: Vec<Quad>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1144,7 +1144,7 @@ pub(crate) struct Frame {
 pub(crate) struct PrepaintStateIndex {
     hitboxes_index: usize,
     tooltip_confines_index: usize,
-    pointer_captures_index: usize,
+    pointer_requests_index: usize,
     tooltips_index: usize,
     deferred_draws_index: usize,
     dispatch_tree_index: usize,
@@ -1310,7 +1310,7 @@ impl Frame {
             tooltip_confines: Vec::new(),
             tooltip_floor: PrepaintStateIndex::default(),
             animations: 0,
-            pointer_captures: Vec::new(),
+            pointer_requests: Vec::new(),
 
             #[cfg(any(test, gpui_element_names))]
             named_elements: Vec::new(),
@@ -1341,7 +1341,7 @@ impl Frame {
         self.painted_images.clear();
         self.tooltip_confines.clear();
         self.tooltip_floor = PrepaintStateIndex::default();
-        self.pointer_captures.clear();
+        self.pointer_requests.clear();
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
@@ -1780,8 +1780,9 @@ pub struct Window {
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
     default_prevented: bool,
-    click_cancelled: bool,
     mouse_position: Point<Pixels>,
+
+    pointer_lock: Option<PointerLock>,
     mouse_hover: MouseHover,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -1821,14 +1822,67 @@ pub struct Window {
     pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
     prompt: Option<RenderablePromptHandle>,
     pub(crate) client_inset: Option<Pixels>,
-    /// The pointer capture that the listeners of the mouse event in dispatch ask for. `None`
-    /// while no mouse event is in dispatch.
-    mouse_event_capture: Option<Option<HitboxId>>,
+    mouse_event_capture: MouseEventCapture,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "profiler")]
     debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay,
     pub(crate) a11y: A11y,
+}
+
+/// A declaration of the pointer in the prepaint of a frame.
+#[derive(Clone, Copy, Debug)]
+enum PointerRequest {
+    /// The hitbox captures the pointer. The last capture of a frame wins.
+    Capture(HitboxId),
+
+    /// The pointer lock lasts. A frame with no lock ends the lock.
+    Lock,
+}
+
+impl Frame {
+    /// The hitbox that captures the pointer in this frame.
+    fn pointer_capture(&self) -> Option<HitboxId> {
+        self.pointer_requests
+            .iter()
+            .rev()
+            .find_map(|request| match request {
+                PointerRequest::Capture(hitbox_id) => Some(*hitbox_id),
+                PointerRequest::Lock => None,
+            })
+    }
+
+    /// Whether this frame keeps the pointer lock.
+    fn keeps_pointer_lock(&self) -> bool {
+        self.pointer_requests
+            .iter()
+            .any(|request| matches!(request, PointerRequest::Lock))
+    }
+}
+
+/// The pointer capture that the listeners of a mouse event ask for.
+#[derive(Clone, Copy)]
+enum MouseEventCapture {
+    /// No mouse event is in dispatch.
+    Idle,
+
+    /// A mouse event is in dispatch, and its listeners asked for no capture so far.
+    InDispatch,
+
+    /// A mouse event is in dispatch, and its listeners asked for this capture last.
+    Requested(HitboxId),
+}
+
+/// A pointer lock of a window.
+#[derive(Clone, Copy)]
+struct PointerLock {
+    /// The point that the lock holds the system cursor at.
+    at: Point<Pixels>,
+
+    /// The bounds of the window when the lock started. The cursor stays at a point of the
+    /// screen, so a change of the bounds or of the scale factor ends the lock.
+    bounds: Bounds<Pixels>,
+    scale_factor: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2706,6 +2760,14 @@ impl Window {
                     .log_err();
             }
         }));
+        platform_window.on_pointer_unlock(Box::new({
+            let mut cx = cx.to_async();
+            move || {
+                handle
+                    .update(&mut cx, |_, window, cx| window.pointer_unlocked(cx))
+                    .log_err();
+            }
+        }));
         platform_window.on_display_changed(Box::new({
             let cx = cx.to_async();
             move || cx.update(|cx| Window::display_changed(handle, cx))
@@ -2755,6 +2817,7 @@ impl Window {
                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
                             SystemWindowTabController::sync_tab_group(cx, tabs);
                         }
+                        window.unlock_pointer(cx);
                         window.modifiers = window.platform_window.modifiers();
                         window.capslock = window.platform_window.capslock();
                         window
@@ -3001,8 +3064,8 @@ impl Window {
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
             default_prevented: true,
-            click_cancelled: false,
             mouse_position,
+            pointer_lock: None,
             mouse_hover: MouseHover::default(),
             modifiers,
             capslock,
@@ -3040,7 +3103,7 @@ impl Window {
             prompt: None,
             client_inset: None,
             image_cache_stack: Vec::new(),
-            mouse_event_capture: None,
+            mouse_event_capture: MouseEventCapture::Idle,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
             #[cfg(feature = "profiler")]
@@ -3762,6 +3825,11 @@ impl Window {
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
         let scale_factor = self.platform_window.scale_factor();
+        if self.pointer_lock.is_some_and(|lock| {
+            lock.bounds != self.platform_window.bounds() || lock.scale_factor != scale_factor
+        }) {
+            self.unlock_pointer(cx);
+        }
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
             if let Some(layout_engine) = self.layout_engine.as_mut() {
@@ -3770,7 +3838,10 @@ impl Window {
         }
         self.viewport_size = self.platform_window.content_size();
         cx.sync_window_update_display(self);
-        self.mouse_position = self.platform_window.mouse_position();
+        // The platform holds the cursor in a lock, and the window keeps the virtual pointer.
+        if self.pointer_lock.is_none() {
+            self.mouse_position = self.platform_window.mouse_position();
+        }
 
         self.refresh();
 
@@ -4466,13 +4537,13 @@ impl Window {
     /// listeners at its release, as a drag that starts from the press does.
     /// The next press clicks again.
     pub fn cancel_click(&mut self) {
-        self.click_cancelled = true;
+        self.mouse_hover.cancel_click();
     }
 
     /// Whether the press of the mouse button that is down fires no click
     /// listeners at its release.
     pub(crate) fn click_cancelled(&self) -> bool {
-        self.click_cancelled
+        self.mouse_hover.click_cancelled()
     }
 
     /// Determine whether the given action is available along the dispatch path to the currently
@@ -4517,6 +4588,82 @@ impl Window {
         self.mouse_position
     }
 
+    /// Locks the pointer, as in <https://w3c.github.io/pointerlock/>: holds the system cursor
+    /// at the mouse position, while the mouse events report a virtual pointer that the
+    /// relative motion of the mouse moves. A press, a release and an exit of the mouse report
+    /// the virtual pointer too. A scroll or a pinch goes to the views at the point of the lock
+    /// and reports that point. The cursor style still decides if the cursor shows.
+    ///
+    /// Only a call outside a draw starts a lock, such as in the press listener of a drag. It
+    /// fails when the window is not active or the platform has no pointer lock. A lock lasts
+    /// one frame. Call this in the prepaint of each frame of the drag to keep the lock. A call
+    /// in prepaint starts no lock. The release of the last held mouse button ends the lock
+    /// after its listeners run, and so do a change of the active status and of the bounds of
+    /// the window. At the end of the lock, the mouse moves to the point of the lock, where the
+    /// cursor is. Returns whether the pointer is locked.
+    pub fn lock_pointer(&mut self) -> bool {
+        if !self.declare_pointer(PointerRequest::Lock)
+            && self.pointer_lock.is_none()
+            && self.is_window_active()
+            && self
+                .platform_window
+                .set_pointer_lock(Some(self.mouse_position))
+        {
+            self.pointer_lock = Some(PointerLock {
+                at: self.mouse_position,
+                bounds: self.platform_window.bounds(),
+                scale_factor: self.scale_factor,
+            });
+            // A frame with no declaration ends the lock.
+            self.refresh();
+        }
+        self.pointer_lock.is_some()
+    }
+
+    /// Declares `request` in the frame in prepaint. Returns false outside of a draw, where the
+    /// request takes effect at once.
+    fn declare_pointer(&mut self, request: PointerRequest) -> bool {
+        match self.invalidator.draw_phase() {
+            DrawPhase::Prepaint => self.next_frame.pointer_requests.push(request),
+            // The hover checks of the frame read its declarations before paint.
+            DrawPhase::Paint => {
+                gpui_util::debug_panic!("{request:?} of the pointer can't start in paint")
+            }
+            DrawPhase::None | DrawPhase::Focus => return false,
+        }
+        true
+    }
+
+    /// The point that the pointer lock holds the system cursor at, if the pointer is locked.
+    pub fn pointer_lock(&self) -> Option<Point<Pixels>> {
+        Some(self.pointer_lock?.at)
+    }
+
+    /// Ends the pointer lock. The mouse moves to the point of the lock, where the cursor is.
+    fn unlock_pointer(&mut self, cx: &mut App) {
+        if self.pointer_lock.is_some() {
+            self.platform_window.set_pointer_lock(None);
+            self.pointer_unlocked(cx);
+        }
+    }
+
+    /// Ends the pointer lock that the platform released. The mouse moves to the point of the
+    /// lock, where the cursor is.
+    fn pointer_unlocked(&mut self, cx: &mut App) {
+        let Some(lock) = self.pointer_lock.take() else {
+            return;
+        };
+        self.mouse_position = lock.at;
+        self.defer(cx, |window, cx| {
+            let event = MouseMoveEvent {
+                position: window.mouse_position,
+                pressed_button: window.mouse_hover.held_button(),
+                modifiers: window.modifiers,
+            };
+            window.dispatch_event(PlatformInput::MouseMove(event), cx);
+        });
+    }
+
     /// Captures the pointer for the hitbox, as in
     /// <https://w3c.github.io/pointerevents/#pointer-capture>. While the capture lasts, this
     /// hitbox and the hitboxes beneath it, such as its ancestors, are hovered as if the mouse
@@ -4532,24 +4679,23 @@ impl Window {
     /// other listeners of the event still see the hover of the hit test. The release of the last
     /// held mouse button ends the capture of the frame on screen.
     pub fn capture_pointer(&mut self, hitbox_id: HitboxId) {
-        match self.invalidator.draw_phase() {
-            DrawPhase::Prepaint => self.next_frame.pointer_captures.push(hitbox_id),
-            // The hover checks of the frame read its capture before paint.
-            DrawPhase::Paint => gpui_util::debug_panic!("a pointer capture can't start in paint"),
-            DrawPhase::None | DrawPhase::Focus => match &mut self.mouse_event_capture {
-                Some(capture) => *capture = Some(hitbox_id),
-                None => {
-                    self.mouse_hover.capture(Some(hitbox_id));
-                    self.update_mouse_hover();
-                }
-            },
+        if self.declare_pointer(PointerRequest::Capture(hitbox_id)) {
+            return;
+        }
+        match self.mouse_event_capture {
+            MouseEventCapture::Idle => {
+                self.mouse_hover.capture(Some(hitbox_id));
+                self.update_mouse_hover();
+            }
+            MouseEventCapture::InDispatch | MouseEventCapture::Requested(_) => {
+                self.mouse_event_capture = MouseEventCapture::Requested(hitbox_id);
+            }
         }
     }
 
     /// Captures the pointer as the frame in draw declares so far.
     fn capture_pointer_as_declared(&mut self) {
-        self.mouse_hover
-            .capture(self.next_frame.pointer_captures.last().copied());
+        self.mouse_hover.capture(self.next_frame.pointer_capture());
     }
 
     /// Finds the hovered hitboxes in the frame on screen. Redraws when their look changes,
@@ -4996,6 +5142,9 @@ impl Window {
         }
 
         self.capture_pointer_as_declared();
+        if !self.next_frame.keeps_pointer_lock() {
+            self.unlock_pointer(cx);
+        }
         self.mouse_hover
             .update(&self.next_frame, self.mouse_position);
 
@@ -5268,7 +5417,7 @@ impl Window {
         PrepaintStateIndex {
             hitboxes_index: self.next_frame.hitboxes.len(),
             tooltip_confines_index: self.next_frame.tooltip_confines.len(),
-            pointer_captures_index: self.next_frame.pointer_captures.len(),
+            pointer_requests_index: self.next_frame.pointer_requests.len(),
             tooltips_index: self.next_frame.tooltip_requests.len(),
             deferred_draws_index: self.next_frame.deferred_draws.len(),
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
@@ -5289,9 +5438,9 @@ impl Window {
             &self.rendered_frame.tooltip_confines
                 [range.start.tooltip_confines_index..range.end.tooltip_confines_index],
         );
-        self.next_frame.pointer_captures.extend_from_slice(
-            &self.rendered_frame.pointer_captures
-                [range.start.pointer_captures_index..range.end.pointer_captures_index],
+        self.next_frame.pointer_requests.extend_from_slice(
+            &self.rendered_frame.pointer_requests
+                [range.start.pointer_requests_index..range.end.pointer_requests_index],
         );
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
@@ -5602,8 +5751,8 @@ impl Window {
                 .tooltip_confines
                 .truncate(index.tooltip_confines_index);
             self.next_frame
-                .pointer_captures
-                .truncate(index.pointer_captures_index);
+                .pointer_requests
+                .truncate(index.pointer_requests_index);
             self.next_frame
                 .tooltip_requests
                 .truncate(index.tooltips_index);
@@ -7245,20 +7394,23 @@ impl Window {
                 self.modifiers = mouse_move.modifiers;
                 PlatformInput::MouseMove(mouse_move)
             }
-            PlatformInput::MouseDown(mouse_down) => {
-                self.mouse_position = mouse_down.position;
+            PlatformInput::MouseDown(mut mouse_down) => {
+                mouse_down.position = self.press_event_position(mouse_down.position);
                 self.modifiers = mouse_down.modifiers;
                 PlatformInput::MouseDown(mouse_down)
             }
-            PlatformInput::MouseUp(mouse_up) => {
-                self.mouse_position = mouse_up.position;
+            PlatformInput::MouseUp(mut mouse_up) => {
+                mouse_up.position = self.press_event_position(mouse_up.position);
                 self.modifiers = mouse_up.modifiers;
                 PlatformInput::MouseUp(mouse_up)
             }
             PlatformInput::MousePressure(mouse_pressure) => {
                 PlatformInput::MousePressure(mouse_pressure)
             }
-            PlatformInput::MouseExited(mouse_exited) => {
+            PlatformInput::MouseExited(mut mouse_exited) => {
+                if self.pointer_lock.is_some() {
+                    mouse_exited.position = self.mouse_position;
+                }
                 self.modifiers = mouse_exited.modifiers;
                 PlatformInput::MouseExited(mouse_exited)
             }
@@ -7267,13 +7419,13 @@ impl Window {
                 self.capslock = modifiers_changed.capslock;
                 PlatformInput::ModifiersChanged(modifiers_changed)
             }
-            PlatformInput::Scroll(scroll_wheel) => {
-                self.mouse_position = scroll_wheel.position;
+            PlatformInput::Scroll(mut scroll_wheel) => {
+                scroll_wheel.position = self.system_cursor_event_position(scroll_wheel.position);
                 self.modifiers = scroll_wheel.modifiers;
                 PlatformInput::Scroll(scroll_wheel)
             }
-            PlatformInput::Pinch(pinch) => {
-                self.mouse_position = pinch.position;
+            PlatformInput::Pinch(mut pinch) => {
+                pinch.position = self.system_cursor_event_position(pinch.position);
                 self.modifiers = pinch.modifiers;
                 PlatformInput::Pinch(pinch)
             }
@@ -7561,17 +7713,46 @@ impl Window {
         });
     }
 
-    fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        if event.is::<MouseDownEvent>() {
-            self.click_cancelled = false;
+    /// The position of a press or a release that the platform reports at `position`. While the
+    /// pointer is locked, it happens at the virtual pointer, where the last move left it.
+    /// Without a lock, the event moves the mouse to `position`.
+    fn press_event_position(&mut self, position: Point<Pixels>) -> Point<Pixels> {
+        if self.pointer_lock.is_none() {
+            self.mouse_position = position;
         }
-        self.mouse_hover
-            .begin_mouse_event(event, self.mouse_position);
-        self.mouse_hover
-            .update(&self.rendered_frame, self.mouse_position);
+        self.mouse_position
+    }
+
+    /// The position of an event that goes to the views under the system cursor, such as a
+    /// scroll. The cursor stays at the lock point while the pointer is locked. Without a lock,
+    /// the event moves the mouse to `position`.
+    fn system_cursor_event_position(&mut self, position: Point<Pixels>) -> Point<Pixels> {
+        match self.pointer_lock {
+            Some(lock) => lock.at,
+            None => {
+                self.mouse_position = position;
+                position
+            }
+        }
+    }
+
+    fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        let pressed_before = self.mouse_hover.is_pressed();
+        // A locked scroll or pinch hits the views at the lock point, away from the mouse position.
+        let position = if let Some(scroll) = event.downcast_ref::<ScrollEvent>() {
+            scroll.position
+        } else if let Some(pinch) = event.downcast_ref::<PinchEvent>() {
+            pinch.position
+        } else {
+            self.mouse_position
+        };
+        self.mouse_hover.begin_mouse_event(event, position);
+        self.mouse_hover.update(&self.rendered_frame, position);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
+            // The inspector picks with the system cursor.
+            self.unlock_pointer(cx);
             self.reset_cursor_style(cx);
             self.handle_inspector_mouse_event(event, cx);
             // When inspector is picking, all other mouse handling is skipped.
@@ -7579,7 +7760,8 @@ impl Window {
         }
 
         let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
-        let outer_event_capture = self.mouse_event_capture.replace(None);
+        let outer_event_capture =
+            mem::replace(&mut self.mouse_event_capture, MouseEventCapture::InDispatch);
 
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
@@ -7617,12 +7799,19 @@ impl Window {
             }
         }
 
-        let capture = mem::replace(&mut self.mouse_event_capture, outer_event_capture).flatten();
-        if self
+        let capture = match mem::replace(&mut self.mouse_event_capture, outer_event_capture) {
+            MouseEventCapture::Requested(hitbox_id) => Some(hitbox_id),
+            MouseEventCapture::Idle | MouseEventCapture::InDispatch => None,
+        };
+        let hover_changed = self
             .mouse_hover
-            .end_mouse_event(event, capture, cx.has_active_drag())
-        {
+            .end_mouse_event(event, capture, cx.has_active_drag());
+        if hover_changed || position != self.mouse_position {
             self.update_mouse_hover();
+        }
+        // The lock of a drag ends with its press.
+        if pressed_before && !self.mouse_hover.is_pressed() {
+            self.unlock_pointer(cx);
         }
 
         // Runs after the listeners so that a drag they start takes effect in this event. Resolving

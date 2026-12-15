@@ -58,6 +58,9 @@ pub(super) struct TabletContext<'a> {
 
     /// The cursor of the windows. None until a window sets one.
     pub cursor: Option<&'a CursorRequest>,
+
+    /// The window where the compositor holds the cursor of the mouse in a pointer lock.
+    pub locked_window: Option<&'a WaylandWindowStatePtr>,
 }
 
 /// The tablet seat of the client and its devices.
@@ -89,11 +92,12 @@ impl Tablets {
         manager: Option<&ZwpTabletManagerV2>,
         seat: &WlSeat,
         qh: &QueueHandle<WaylandClientStatePtr>,
+        locked_window: Option<&WaylandWindowStatePtr>,
     ) -> Vec<ToolSteps> {
         let exits = self
             .tools
             .drain()
-            .filter_map(|(_, tool)| tool.remove())
+            .filter_map(|(_, tool)| tool.remove(locked_window))
             .collect();
         for tablet in self.tablets.drain(..) {
             tablet.destroy();
@@ -226,20 +230,35 @@ impl TabletTool {
         self.cursor_surface.show_cursor(cursor, buffers, target);
     }
 
+    /// Applies the events since the last frame. Returns the steps for the window of the tool.
+    fn frame(&mut self, locked_window: Option<&WaylandWindowStatePtr>) -> Option<ToolSteps> {
+        let locked = locked_window
+            .zip(self.window.as_ref())
+            .is_some_and(|(locked, window)| locked.ptr_eq(window));
+        let mut pointer = self
+            .window
+            .as_ref()
+            .and_then(|window| window.pointer_position());
+        let steps = self.state.frame(&mut pointer, locked);
+        let window = if self.state.near {
+            self.window.clone()
+        } else {
+            self.window.take()
+        }?;
+        window.set_pointer_position(pointer);
+        Some(ToolSteps { window, steps })
+    }
+
     /// Ends the proximity of the tool and destroys it. The compositor sends no
     /// `proximity_out` for a removed tool. Returns the steps for the window of the tool.
-    fn remove(mut self) -> Option<ToolSteps> {
+    fn remove(mut self, locked_window: Option<&WaylandWindowStatePtr>) -> Option<ToolSteps> {
         self.state.pending.proximity_out = true;
-        let steps = self.state.frame();
-        let window = self.window.take();
+        let exit = self.frame(locked_window);
         if let Some(device) = &self.cursor_shape_device {
             device.destroy();
         }
         self.tool.destroy();
-        Some(ToolSteps {
-            window: window?,
-            steps,
-        })
+        exit
     }
 }
 
@@ -298,7 +317,12 @@ enum Step {
 struct ToolState {
     near: bool,
     down: bool,
+
+    /// Where the tip of the tool is.
     position: Point<Pixels>,
+
+    /// Where the events of the tool are. It is the tip, or the virtual pointer of a lock.
+    at: Point<Pixels>,
     pressure: f32,
 
     /// The buttons that the tool holds, in the order of their presses. The tip is the left
@@ -318,16 +342,31 @@ struct ToolState {
 }
 
 impl ToolState {
-    /// Applies the events since the last frame.
-    fn frame(&mut self) -> Vec<Step> {
+    /// Applies the events since the last frame. The tool moves `pointer`, the last position of
+    /// the mouse or a tool on its window. While `locked`, the motion of the tool moves the
+    /// virtual pointer, as the relative motion of the mouse does. The compositor holds only the
+    /// cursor of the mouse.
+    fn frame(&mut self, pointer: &mut Option<Point<Pixels>>, locked: bool) -> Vec<Step> {
         let pending = std::mem::take(&mut self.pending);
         let mut steps = Vec::new();
+        let was_near = self.near;
         self.near |= pending.proximity_in;
         if !self.near {
             return steps;
         }
-        if let Some(position) = pending.motion {
-            self.position = position;
+        let tip = pending.motion.unwrap_or(self.position);
+        let motion = if was_near {
+            tip - self.position
+        } else {
+            Point::default()
+        };
+        self.position = tip;
+        self.at = match *pointer {
+            Some(pointer) if locked => pointer + motion,
+            _ => tip,
+        };
+        if locked || pending.motion.is_some() || pending.proximity_in {
+            *pointer = Some(self.at);
         }
         if let Some(pressure) = pending.pressure {
             self.pressure = pressure;
@@ -340,7 +379,7 @@ impl ToolState {
         if pending.proximity_in || pending.motion.is_some() || pressure_changed || resumed {
             steps.push(Step::Pen(self.pen()));
             steps.push(Step::Move {
-                position: self.position,
+                position: self.at,
                 pressed: self.pressed,
             });
         }
@@ -367,7 +406,7 @@ impl ToolState {
             }
             self.near = false;
             steps.push(Step::Pen(PenEvent::Leave));
-            steps.push(Step::Exit(self.position));
+            steps.push(Step::Exit(self.at));
             steps.push(Step::Hover(false));
         }
         steps
@@ -376,7 +415,7 @@ impl ToolState {
     fn pen(&self) -> PenEvent {
         if self.down {
             PenEvent::Touch {
-                position: self.position,
+                position: self.at,
                 pressure: self.pressure,
             }
         } else {
@@ -388,8 +427,8 @@ impl ToolState {
         self.hold(button, true);
         Step::Press {
             button,
-            position: self.position,
-            click_count: self.click.press(button, self.position),
+            position: self.at,
+            click_count: self.click.press(button, self.at),
         }
     }
 
@@ -397,7 +436,7 @@ impl ToolState {
         self.hold(button, false);
         Step::Release {
             button,
-            position: self.position,
+            position: self.at,
             click_count: self.click.count(),
         }
     }
@@ -560,24 +599,16 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandClientStatePtr {
                 press.then_some(serial)
             }
             zwp_tablet_tool_v2::Event::Frame { .. } => {
-                let steps = entry.state.frame();
-                let window = if entry.state.near {
-                    entry.window.clone()
-                } else {
-                    entry.window.take()
-                };
+                let steps = entry.frame(context.locked_window);
                 drop(state);
-                if let Some(window) = window {
-                    this.dispatch_tool_steps(&window, steps);
+                if let Some(steps) = steps {
+                    steps.dispatch(this);
                 }
                 return;
             }
             zwp_tablet_tool_v2::Event::Removed => {
-                let exit = context
-                    .tablets
-                    .tools
-                    .remove(&tool.id())
-                    .and_then(TabletTool::remove);
+                let entry = context.tablets.tools.remove(&tool.id());
+                let exit = entry.and_then(|entry| entry.remove(context.locked_window));
                 drop(state);
                 if let Some(exit) = exit {
                     exit.dispatch(this);
@@ -790,8 +821,13 @@ mod tests {
     #[test]
     fn a_stroke_gives_pen_samples_before_its_mouse_events() {
         let mut tool = ToolState::default();
+        let mut pointer = None;
         tool.pending.motion = Some(at(5.0, 6.0));
-        assert_eq!(tool.frame(), [], "a motion with no proximity");
+        assert_eq!(
+            tool.frame(&mut pointer, false),
+            [],
+            "a motion with no proximity"
+        );
 
         tool.pending.proximity_in = true;
         tool.pending.motion = Some(at(10.5, 20.25));
@@ -801,7 +837,7 @@ mod tests {
             pressed: None,
         };
         assert_eq!(
-            tool.frame(),
+            tool.frame(&mut pointer, false),
             [Step::Hover(true), Step::Pen(PenEvent::Hover), hover]
         );
 
@@ -816,7 +852,7 @@ mod tests {
             position: at(10.5, 20.25),
             click_count: 1,
         };
-        assert_eq!(tool.frame(), [Step::Pen(touch), press]);
+        assert_eq!(tool.frame(&mut pointer, false), [Step::Pen(touch), press]);
 
         // A change of pressure alone is a sample too.
         tool.pending.pressure = Some(0.5);
@@ -828,7 +864,7 @@ mod tests {
             position: at(10.5, 20.25),
             pressed: Some(MouseButton::Left),
         };
-        assert_eq!(tool.frame(), [Step::Pen(touch), drag]);
+        assert_eq!(tool.frame(&mut pointer, false), [Step::Pen(touch), drag]);
 
         tool.pending.motion = Some(at(12.0, 21.0));
         tool.pending.up = true;
@@ -846,18 +882,65 @@ mod tests {
             click_count: 1,
         };
         assert_eq!(
-            tool.frame(),
+            tool.frame(&mut pointer, false),
             [Step::Pen(touch), drag, Step::Pen(PenEvent::Hover), release]
+        );
+        assert_eq!(pointer, Some(at(12.0, 21.0)), "the tool moves the pointer");
+    }
+
+    #[test]
+    fn a_tool_in_a_pointer_lock_moves_the_virtual_pointer_by_its_motion() {
+        let mut tool = ToolState::default();
+        let mut pointer = Some(at(100.0, 50.0));
+        tool.pending.proximity_in = true;
+        tool.pending.motion = Some(at(10.0, 20.0));
+        tool.frame(&mut pointer, true);
+        assert_eq!(
+            pointer,
+            Some(at(100.0, 50.0)),
+            "the tool comes near at the pointer"
+        );
+
+        tool.pending.motion = Some(at(13.0, 24.0));
+        tool.pending.down = true;
+        tool.pending.pressure = Some(0.5);
+        let at_pointer = at(103.0, 54.0);
+        let touch = PenEvent::Touch {
+            position: at_pointer,
+            pressure: 0.5,
+        };
+        let drag = Step::Move {
+            position: at_pointer,
+            pressed: None,
+        };
+        let press = Step::Press {
+            button: MouseButton::Left,
+            position: at_pointer,
+            click_count: 1,
+        };
+        assert_eq!(
+            tool.frame(&mut pointer, true),
+            [Step::Pen(PenEvent::Hover), drag, Step::Pen(touch), press]
+        );
+        assert_eq!(pointer, Some(at_pointer));
+
+        tool.pending.motion = Some(at(14.0, 24.0));
+        tool.frame(&mut pointer, false);
+        assert_eq!(
+            pointer,
+            Some(at(14.0, 24.0)),
+            "the end of the lock gives the tip"
         );
     }
 
     #[test]
     fn a_pen_that_leaves_releases_its_buttons() {
         let mut tool = ToolState::default();
+        let mut pointer = None;
         tool.pending.proximity_in = true;
         tool.pending.motion = Some(at(1.0, 2.0));
         tool.pending.pressure = Some(1.0);
-        tool.frame();
+        tool.frame(&mut pointer, false);
 
         tool.pending.buttons.push((MouseButton::Right, true));
         let press = Step::Press {
@@ -865,7 +948,7 @@ mod tests {
             position: at(1.0, 2.0),
             click_count: 1,
         };
-        assert_eq!(tool.frame(), [press]);
+        assert_eq!(tool.frame(&mut pointer, false), [press]);
         assert_eq!(tool.pressed, Some(MouseButton::Right));
 
         tool.pending.proximity_out = true;
@@ -875,7 +958,7 @@ mod tests {
             click_count: 1,
         };
         assert_eq!(
-            tool.frame(),
+            tool.frame(&mut pointer, false),
             [
                 release(MouseButton::Right),
                 Step::Pen(PenEvent::Leave),
@@ -890,11 +973,12 @@ mod tests {
     #[test]
     fn a_barrel_click_during_a_stroke_keeps_the_left_button_pressed() {
         let mut tool = ToolState::default();
+        let mut pointer = None;
         tool.pending.proximity_in = true;
         tool.pending.motion = Some(at(1.0, 2.0));
         tool.pending.down = true;
         tool.pending.pressure = Some(0.5);
-        tool.frame();
+        tool.frame(&mut pointer, false);
         let press = |button| Step::Press {
             button,
             position: at(2.0, 2.0),
@@ -908,7 +992,7 @@ mod tests {
 
         tool.pending.motion = Some(at(2.0, 2.0));
         tool.pending.buttons.push((MouseButton::Right, true));
-        tool.frame();
+        tool.frame(&mut pointer, false);
         assert_eq!(tool.pressed, Some(MouseButton::Left));
 
         tool.pending.buttons.push((MouseButton::Right, false));
@@ -922,7 +1006,7 @@ mod tests {
             pressed: Some(MouseButton::Left),
         };
         assert_eq!(
-            tool.frame(),
+            tool.frame(&mut pointer, false),
             [Step::Pen(touch), drag, release(MouseButton::Right)]
         );
 
@@ -930,7 +1014,7 @@ mod tests {
         tool.pending.buttons.push((MouseButton::Middle, true));
         tool.pending.up = true;
         assert_eq!(
-            tool.frame(),
+            tool.frame(&mut pointer, false),
             [
                 press(MouseButton::Middle),
                 Step::Pen(PenEvent::Hover),
@@ -940,13 +1024,13 @@ mod tests {
         assert_eq!(tool.pressed, Some(MouseButton::Middle));
 
         tool.pending.down = true;
-        tool.frame();
+        tool.frame(&mut pointer, false);
         assert_eq!(tool.held, [MouseButton::Middle, MouseButton::Left]);
         assert_eq!(tool.pressed, Some(MouseButton::Left));
 
         tool.pending.proximity_out = true;
         assert_eq!(
-            tool.frame(),
+            tool.frame(&mut pointer, false),
             [
                 Step::Pen(PenEvent::Hover),
                 release(MouseButton::Left),
@@ -963,22 +1047,27 @@ mod tests {
     #[test]
     fn a_tool_gives_the_pen_again_after_the_mouse_moves() {
         let mut tool = ToolState::default();
+        let mut pointer = None;
         tool.pending.proximity_in = true;
         tool.pending.motion = Some(at(1.0, 2.0));
-        tool.frame();
+        tool.frame(&mut pointer, false);
 
         tool.yielded = true;
         let hover = Step::Move {
             position: at(1.0, 2.0),
             pressed: None,
         };
-        assert_eq!(tool.frame(), [Step::Pen(PenEvent::Hover), hover]);
-        assert_eq!(tool.frame(), []);
+        assert_eq!(
+            tool.frame(&mut pointer, false),
+            [Step::Pen(PenEvent::Hover), hover]
+        );
+        assert_eq!(tool.frame(&mut pointer, false), []);
     }
 
     #[test]
     fn a_tool_with_no_pressure_axis_touches_at_full_pressure() {
         let mut tool = ToolState::new();
+        let mut pointer = None;
         tool.pending.proximity_in = true;
         tool.pending.motion = Some(at(1.0, 2.0));
         tool.pending.down = true;
@@ -986,7 +1075,7 @@ mod tests {
             position: at(1.0, 2.0),
             pressure: 1.0,
         };
-        assert!(tool.frame().contains(&Step::Pen(touch)));
+        assert!(tool.frame(&mut pointer, false).contains(&Step::Pen(touch)));
 
         tool.reset();
         assert_eq!(tool.pressure, 1.0, "the pressure belongs to the tool");
