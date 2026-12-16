@@ -22,6 +22,8 @@ mod wgpu_renderer;
 mod window_renderer;
 
 #[cfg(not(target_family = "wasm"))]
+pub use adapter_choice::{ADAPTER_NAME_VAR, DEVICE_ID_VAR};
+#[cfg(not(target_family = "wasm"))]
 pub use adapter_policy::{AdapterPolicy, set_adapter_policy};
 #[cfg(not(target_family = "wasm"))]
 pub use backend_groups::BackendGroup;

@@ -6,6 +6,12 @@ use anyhow::Context as _;
 use gpui_util::ResultExt;
 use std::collections::HashSet;
 
+/// The environment variable that puts the adapters whose name contains its value first.
+pub const ADAPTER_NAME_VAR: &str = "WGPU_ADAPTER_NAME";
+
+/// The environment variable that puts the adapters of the GPU with its PCI device ID first.
+pub const DEVICE_ID_VAR: &str = "GPUI_DEVICE_ID";
+
 /// The kind of adapters that a window tries in one pass over the groups. Each
 /// adapter is of one kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +76,7 @@ impl<'a> AdapterChoice<'a> {
         policy: &'a dyn AdapterPolicy,
     ) -> Self {
         Self {
-            adapter_name: adapter_name_of(std::env::var("WGPU_ADAPTER_NAME").ok()),
+            adapter_name: adapter_name_of(std::env::var(ADAPTER_NAME_VAR).ok()),
             device_id: device_id_of_env(),
             compositor_gpu,
             policy,
@@ -213,7 +219,7 @@ fn adapter_name_of(value: Option<String>) -> Option<String> {
 
 /// The value of `GPUI_DEVICE_ID`.
 fn device_id_of_env() -> Option<u32> {
-    match std::env::var("GPUI_DEVICE_ID") {
+    match std::env::var(DEVICE_ID_VAR) {
         Ok(value) => parse_pci_id(&value)
             .context("Failed to parse device ID from `GPUI_DEVICE_ID` environment variable")
             .log_err(),
