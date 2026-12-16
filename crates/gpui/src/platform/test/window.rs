@@ -839,7 +839,6 @@ impl PlatformWindow for TestWindow {
         self.0.lock().sprite_atlas.clone()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     fn render_to_pending_image(&self, scene: &Scene) -> anyhow::Result<crate::PendingImage> {
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
