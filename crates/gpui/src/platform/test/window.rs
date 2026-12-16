@@ -1,9 +1,9 @@
 use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId,
-    FileDropEvent, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, PendingImage, Pixels,
-    Platform, PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size,
-    TestDisplay, TestPlatform, TextInputConfiguration, TextInputStateChange, WindowAppearance,
+    FileDropEvent, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform,
+    PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TestDisplay,
+    TestPlatform, TextInputConfiguration, TextInputStateChange, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets, WindowParams,
     WindowVisibility,
 };
@@ -840,7 +840,7 @@ impl PlatformWindow for TestWindow {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    fn render_to_pending_image(&self, scene: &Scene) -> anyhow::Result<PendingImage> {
+    fn render_to_pending_image(&self, scene: &Scene) -> anyhow::Result<crate::PendingImage> {
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
         let size = state.bounds.size;

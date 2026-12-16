@@ -1,6 +1,6 @@
 //! Renders to a texture in place of a surface and reads the pixels back on any thread.
 
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(test, headless_renderer))]
 use super::FrameQueries;
 use super::{TextRendering, WgpuRendererCore};
 use crate::DeviceErrorState;
@@ -58,7 +58,7 @@ impl OffscreenTarget {
 
     /// Renders the scene to the target. The arguments after `scene` are as for
     /// `WgpuRendererCore::render_frame`.
-    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    #[cfg(any(test, headless_renderer))]
     pub(super) fn render(
         &self,
         core: &mut WgpuRendererCore,
