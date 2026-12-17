@@ -2802,10 +2802,14 @@ impl Interactivity {
                     //
                     // This design avoids an ABA problem that happens if you
                     // store the focus handle that registered the keypress.
+                    //
+                    // An auto-repeat of a held key is ignored. Focus can move
+                    // onto this element while the key is down, and the repeat
+                    // must not arm a click for its release.
                     window.on_key_event({
                         let pending_keyboard_down = pending_keyboard_down.clone();
                         move |event: &KeyDownEvent, phase, window, _cx| {
-                            if phase.bubble() && !window.default_prevented() {
+                            if phase.bubble() && !window.default_prevented() && !event.is_held {
                                 let stroke = &event.keystroke;
                                 let is_activation_key = (stroke.key.eq("enter")
                                     || stroke.key.eq("space"))
@@ -5458,13 +5462,27 @@ mod tests {
     }
 
     fn key_down(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
+        dispatch_key_down(cx, window, key, false);
+    }
+
+    /// An auto-repeat of `key` while it is held down.
+    fn key_repeat(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
+        dispatch_key_down(cx, window, key, true);
+    }
+
+    fn dispatch_key_down(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        key: &str,
+        is_held: bool,
+    ) {
         let os = cx.read(|cx| cx.platform_info().os);
         let keystroke = Keystroke::parse_with_os(key, os).unwrap();
         cx.update_window(window, |_, window, cx| {
             window.dispatch_event(
                 KeyDownEvent {
                     keystroke,
-                    is_held: false,
+                    is_held,
                     prefer_character_input: false,
                 }
                 .to_platform_input(),
@@ -5560,6 +5578,41 @@ mod tests {
 
         // ...so neither element is clicked: "a" never saw the up, and "b"
         // never saw the down.
+        assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
+    }
+
+    /// Holding Enter on a focused element fires one click on release. The
+    /// auto-repeats keep the pending activation.
+    #[test]
+    fn keyboard_activation_fires_one_click_for_a_held_key() {
+        let (mut cx, window, clicks, focus_a, _focus_b) = setup_keyboard_activation_test();
+
+        focus_and_draw(&mut cx, window, &focus_a);
+        key_down(&mut cx, window, "enter");
+        key_repeat(&mut cx, window, "enter");
+        key_repeat(&mut cx, window, "enter");
+        key_up(&mut cx, window, "enter");
+
+        assert_eq!(*clicks.borrow(), vec!["a"]);
+    }
+
+    /// An auto-repeat must not arm an element that took focus while the key
+    /// was held. Otherwise holding Enter on a confirm action that moves focus
+    /// to a button clicks that button on release.
+    #[test]
+    fn keyboard_activation_ignores_repeats_after_focus_change() {
+        let (mut cx, window, clicks, focus_a, focus_b) = setup_keyboard_activation_test();
+
+        // Enter pressed while "a" is focused...
+        focus_and_draw(&mut cx, window, &focus_a);
+        key_down(&mut cx, window, "enter");
+
+        // ...focus moves to "b" while the key is held, and the key repeats...
+        focus_and_draw(&mut cx, window, &focus_b);
+        key_repeat(&mut cx, window, "enter");
+        key_up(&mut cx, window, "enter");
+
+        // ...so "b" never saw the press and is not clicked.
         assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
     }
 
